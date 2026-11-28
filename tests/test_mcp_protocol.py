@@ -19,11 +19,6 @@ from rigol_mcp import scope as scope_mod
 from rigol_mcp import server as srv
 
 
-@pytest.fixture(params=["legacy", "auto"])
-def protocol_mode(request):
-    return request.param
-
-
 @pytest.fixture
 def client(protocol_mode, monkeypatch):
     accesses = []

@@ -5,7 +5,12 @@ All tests run fully offline — there is no real instrument. The pyvisa ``Resour
 canned responses, so the SCPI/transport logic can be exercised deterministically.
 """
 
+from contextlib import asynccontextmanager
+
+import httpx2
 import pytest
+from mcp import Client
+from mcp.client.streamable_http import streamable_http_client
 
 from rigol_mcp import scope as scope_mod
 
@@ -106,19 +111,42 @@ class FakeResourceManager:
         self.closed = True
 
 
+@pytest.fixture(params=["legacy", "auto"])
+def protocol_mode(request):
+    return request.param
+
+
+@asynccontextmanager
+async def mcp_http_client(url, headers, *, mode="auto", **http_options):
+    async with (
+        httpx2.AsyncClient(headers=headers, timeout=5, trust_env=False, **http_options) as http,
+        Client(streamable_http_client(url, http_client=http), mode=mode, read_timeout_seconds=5) as client,
+    ):
+        if mode == "legacy":
+            assert client.protocol_version < "2026-07-28"
+        else:
+            assert client.protocol_version == "2026-07-28"
+        yield client
+
+
 @pytest.fixture(autouse=True)
 def clean_env_and_cache(monkeypatch):
     """Isolate every test: clear RIGOL_* env (incl. anything loaded from .env) and reset
     the module-level cached connection / backend hint in rigol_mcp.scope."""
-    for var in ("RIGOL_IP", "RIGOL_USB", "RIGOL_USB_SERIAL", "RIGOL_SCREENSHOT_DIR",
-                "RIGOL_ENABLE_SEND_RAW"):
+    for var in ("RIGOL_IP", "RIGOL_USB", "RIGOL_USB_SERIAL", "RIGOL_USB_RESOURCE",
+                "RIGOL_USB_SKIP_CLEAR", "RIGOL_SCREENSHOT_DIR", "RIGOL_ENABLE_SEND_RAW",
+                "RIGOL_MCP_TRANSPORT", "RIGOL_MCP_HOST", "RIGOL_MCP_PORT", "RIGOL_MCP_TOKEN",
+                "RIGOL_MCP_ALLOW_NO_AUTH", "RIGOL_MCP_ALLOWED_HOSTS",
+                "RIGOL_MCP_SSL_CERTFILE", "RIGOL_MCP_SSL_KEYFILE"):
         monkeypatch.delenv(var, raising=False)
     scope_mod._rm = None
     scope_mod._scope = None
     scope_mod._usb_backend_hint = None
     scope_mod._driver = None
+    scope_mod._idn = None
     yield
     scope_mod._rm = None
     scope_mod._scope = None
     scope_mod._usb_backend_hint = None
     scope_mod._driver = None
+    scope_mod._idn = None

@@ -1,8 +1,13 @@
 """Rigol DS1000Z MCP server."""
 
+import argparse
 import base64
+import hmac
 import json
+import sys
 import os
+import ssl
+from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
 
@@ -25,6 +30,8 @@ from mcp.server.stdio import stdio_server
 
 from rigol_mcp.waveform_analysis import describe_waveform as _describe_waveform
 from rigol_mcp.memory_export import get_acquisition_info, export_acquisition
+from rigol_mcp.models import ANALOG_CHANNELS
+from rigol_mcp.worker import InstrumentWorker
 from rigol_mcp.scope import (
     get_scope, invalidate_scope, disconnect_scope, usb_in_use, active_backend,
     screenshot_png,
@@ -36,7 +43,38 @@ from rigol_mcp.scope import (
     get_scope_state, set_channel, set_timebase, set_trigger, get_waveform,
 )
 
-# Serialises all VISA operations — the underlying TCP socket is not thread/async safe.
+_worker: InstrumentWorker | None = None
+_worker_users = 0
+
+
+async def _close_scope():
+    async with _scope_lock:
+        disconnect_scope()
+
+
+@asynccontextmanager
+async def _instrument_lifespan(_server):
+    """Share one worker across sessions; HTTP also retains it between sessions."""
+    global _worker, _worker_users, _scope_lock
+    if _worker is None:
+        _scope_lock = asyncio.Lock()
+        _worker = InstrumentWorker(_close_scope)
+    elif _worker_users == 0:
+        raise RuntimeError("Instrument worker is shutting down")
+    _worker_users += 1
+    try:
+        yield {}
+    finally:
+        _worker_users -= 1
+        if _worker_users == 0:
+            try:
+                await _worker.aclose()
+            finally:
+                _worker = None
+
+
+# Protects individual VISA operations within the instrument worker. Its queue
+# additionally serialises complete tools, including readback and screenshot cleanup.
 _scope_lock = asyncio.Lock()
 _last_call_time: float = 0.0
 _MIN_INTERVAL = 0.1          # 100 ms minimum between SCPI operations
@@ -109,9 +147,9 @@ async def list_tools() -> list[types.Tool]:
             input_schema={
                 "type": "object", "additionalProperties": False,
                 "properties": {
-                    "channels": {"type": "array", "minItems": 1, "maxItems": 4,
+                    "channels": {"type": "array", "minItems": 1, "maxItems": len(ANALOG_CHANNELS),
                                  "uniqueItems": True, "items": {"type": "string",
-                                 "enum": ["CHAN1", "CHAN2", "CHAN3", "CHAN4"]}},
+                                 "enum": list(ANALOG_CHANNELS)}},
                     "output_dir": {"type": "string", "description": "Local parent directory; "
                                    "defaults to RIGOL_WAVEFORM_DIR or waveforms/. A unique export "
                                    "subdirectory is created; existing captures are never overwritten."},
@@ -139,7 +177,8 @@ async def list_tools() -> list[types.Tool]:
                 "Identify the instrument and report connection details. "
                 "Always returns the connection block (transport, RIGOL_USB/RIGOL_IP env "
                 "vars, backend hint, resource string, session state, and the detected "
-                "dialect driver — DS1000Z, DHO, …) followed by the scope's *IDN? string. "
+                "dialect driver — DS1000Z, DHO, …), documented model and available analog "
+                "channels, followed by the scope's *IDN? string. "
                 "If the *IDN? query fails, the connection block is still returned with "
                 "the error — use it to spot LAN-vs-USB misconfig or an unreachable IP "
                 "before assuming the scope itself is the problem. "
@@ -163,9 +202,11 @@ async def list_tools() -> list[types.Tool]:
             name="set_channel",
             description=(
                 "Configure a channel. Only specified parameters are changed. "
-                "channel: CHAN1–CHAN4. "
+                "channel must exist on the connected model; idn reports available analog channels. "
                 "scale_v_div: V/div. offset_v: volts. coupling: AC, DC, or GND. "
                 "probe: attenuation ratio (1, 10, 100, …). "
+                "On MHO900/MHO98, scale/offset changes require a displayed channel or display=true "
+                "in this call; hide the channel in a separate call afterward if needed. "
                 "Parameter names match get_scope_state output for easy round-tripping. "
                 "Returns the resulting channel configuration. "
                 "Do not call concurrently with any other rigol tool."
@@ -173,7 +214,7 @@ async def list_tools() -> list[types.Tool]:
             input_schema={
                 "type": "object",
                 "properties": {
-                    "channel":    {"type": "string", "enum": ["CHAN1", "CHAN2", "CHAN3", "CHAN4"]},
+                    "channel":    {"type": "string", "enum": list(ANALOG_CHANNELS)},
                     "display":    {"type": "boolean", "description": "Turn channel on/off"},
                     "scale_v_div": {"type": ["number", "string"], "description": "Vertical scale in V/div"},
                     "offset_v":   {"type": ["number", "string"], "description": "Vertical offset in volts"},
@@ -209,10 +250,10 @@ async def list_tools() -> list[types.Tool]:
             name="set_trigger",
             description=(
                 "Configure edge trigger. "
-                "source: CHAN1–CHAN4 or EXT. "
+                "source: an analog channel available on the connected model, or EXT. "
                 "slope: POS (rising), NEG (falling), or RFAL (either). "
                 "level: trigger level in volts. "
-                "Returns the resulting trigger configuration. "
+                "Returns the resulting trigger configuration and any verification warnings. "
                 "Do not call concurrently with any other rigol tool."
             ),
             input_schema={
@@ -235,14 +276,14 @@ async def list_tools() -> list[types.Tool]:
                 "On DHO, keep acquisition running — the DHO measurement engine only populates "
                 "item values from live acquisitions; some items (VMAX/VMIN/VTOP/FREQUENCY/…) "
                 "return 9.9E37 if first queried on a stopped scope. "
-                "channel: CHAN1–CHAN4. "
+                "channel must exist on the connected model; idn reports available analog channels. "
                 "item: VMAX, VMIN, VPP, "
                 "VTOP (pulse top flat level, histogram-derived — not the same as VMAX), "
                 "VBASE (pulse base flat level — not the same as VMIN), "
                 "VAMP (=VTOP−VBASE — not the same as VPP=VMAX−VMIN), "
                 "VAVG, VRMS (RMS over screen window), PVRMS (RMS over one period), "
                 "VUPPER/VMID/VLOWER (timing thresholds at 90%/50%/10% of VAMP by default), "
-                "VARIANCE (statistical variance of voltage samples), "
+                "VARIANCE (statistical variance of voltage samples; unavailable on MHO900/MHO98), "
                 "FREQUENCY, PERIOD, PWIDTH, NWIDTH, PDUTY, NDUTY, "
                 "RTIME, FTIME, OVERSHOOT, PRESHOOT, "
                 "PSLEWRATE, NSLEWRATE (slew rate, V/s), "
@@ -260,7 +301,7 @@ async def list_tools() -> list[types.Tool]:
             input_schema={
                 "type": "object",
                 "properties": {
-                    "channel": {"type": "string", "enum": ["CHAN1", "CHAN2", "CHAN3", "CHAN4"]},
+                    "channel": {"type": "string", "enum": list(ANALOG_CHANNELS)},
                     "item":    {"type": "string", "description": "Measurement item (e.g. FREQUENCY, VPP, VRMS)"},
                 },
                 "required": ["channel", "item"],
@@ -271,11 +312,12 @@ async def list_tools() -> list[types.Tool]:
             description=(
                 "Query a two-source delay or phase measurement between two channels. "
                 "source1 is the reference channel, source2 is the measured channel. "
+                "Both must be analog channels available on the connected model. "
                 "DS1000Z items: RDELAY (rising-edge delay, seconds), FDELAY (falling-edge delay, seconds), "
                 "RPHASE (rising-edge phase, degrees), FPHASE (falling-edge phase, degrees). "
-                "DHO series exposes a 4-way matrix: RRDELAY/RFDELAY/FRDELAY/FFDELAY and "
+                "DHO and MHO900/MHO98 expose a 4-way matrix: RRDELAY/RFDELAY/FRDELAY/FFDELAY and "
                 "RRPHASE/RFPHASE/FRPHASE/FFPHASE (first letter = source1 edge, second = source2 edge). "
-                "On DHO the DS1000Z names are auto-mapped to their homogeneous equivalents "
+                "On those families the DS1000Z names are auto-mapped to their homogeneous equivalents "
                 "(RDELAY→RRDELAY, FDELAY→FFDELAY, RPHASE→RRPHASE, FPHASE→FFPHASE). "
                 "For stable readings: on DS1000Z, stop acquisition first. "
                 "On DHO, keep acquisition running (see `measure` for details). "
@@ -286,8 +328,8 @@ async def list_tools() -> list[types.Tool]:
             input_schema={
                 "type": "object",
                 "properties": {
-                    "source1": {"type": "string", "enum": ["CHAN1", "CHAN2", "CHAN3", "CHAN4"], "description": "Reference channel"},
-                    "source2": {"type": "string", "enum": ["CHAN1", "CHAN2", "CHAN3", "CHAN4"], "description": "Measured channel"},
+                    "source1": {"type": "string", "enum": list(ANALOG_CHANNELS), "description": "Reference channel"},
+                    "source2": {"type": "string", "enum": list(ANALOG_CHANNELS), "description": "Measured channel"},
                     "item":    {"type": "string", "enum": [
                         "RDELAY", "FDELAY", "RPHASE", "FPHASE",
                         "RRDELAY", "RFDELAY", "FRDELAY", "FFDELAY",
@@ -301,6 +343,7 @@ async def list_tools() -> list[types.Tool]:
             name="get_waveform",
             description=(
                 "Download and analyse the current waveform for a channel (NORM screen buffer, up to ~1000–1200 points depending on scope). "
+                "The channel must exist on the connected model. "
                 "Preferred over screenshot for inspecting the trace — the text analysis is "
                 "cheaper and easier to reason over than an image. "
                 "Stop or single-trigger the scope first for consistent data. "
@@ -320,7 +363,7 @@ async def list_tools() -> list[types.Tool]:
             input_schema={
                 "type": "object",
                 "properties": {
-                    "channel":  {"type": "string", "enum": ["CHAN1", "CHAN2", "CHAN3", "CHAN4"]},
+                    "channel":  {"type": "string", "enum": list(ANALOG_CHANNELS)},
                     "raw_data": {"type": "boolean", "description": "Return raw time/voltage JSON arrays instead of text analysis (default false)"},
                 },
                 "required": ["channel"],
@@ -334,7 +377,8 @@ async def list_tools() -> list[types.Tool]:
                 "TRACK (cursors snap to and follow the waveform at the X position). "
                 "Omit mode to keep current mode. "
                 "ax/bx: cursor A/B time positions in seconds. "
-                "Returns the resulting cursor readouts. "
+                "Returns the resulting cursor readouts, retrying unavailable values briefly. "
+                "Readouts that remain invalid are labelled unavailable. "
                 "Do not call concurrently with any other rigol tool."
             ),
             input_schema={
@@ -353,6 +397,7 @@ async def list_tools() -> list[types.Tool]:
                 "Read current cursor mode and all cursor readouts. "
                 "AX_s and BX_s are time positions in seconds. "
                 "inv_delta_x is 1/Δt — the frequency between the two cursors. "
+                "Retries unavailable values briefly and labels persistent invalid readouts. "
                 "Do not call concurrently with any other rigol tool."
             ),
             input_schema={"type": "object", "properties": {}, "required": []},
@@ -381,7 +426,7 @@ async def list_tools() -> list[types.Tool]:
         ),
         types.Tool(
             name="run",
-            description="Start continuous acquisition. Returns trigger status after the command. Do not call concurrently with any other rigol tool.",
+            description="Start continuous acquisition. Waits briefly for an active trigger status, or reports a state timeout. Do not call concurrently with any other rigol tool.",
             input_schema={"type": "object", "properties": {}, "required": []},
         ),
         types.Tool(
@@ -389,7 +434,7 @@ async def list_tools() -> list[types.Tool]:
             description=(
                 "Stop acquisition and freeze the display. "
                 "Use before reading measurements or cursors for stable values. "
-                "Returns trigger status after the command. "
+                "Confirms STOP before returning, or reports a state timeout. "
                 "Do not call concurrently with any other rigol tool."
             ),
             input_schema={"type": "object", "properties": {}, "required": []},
@@ -398,7 +443,7 @@ async def list_tools() -> list[types.Tool]:
             name="single",
             description=(
                 "Arm the scope for a single acquisition; stops automatically after one trigger event. "
-                "Returns trigger status. "
+                "Returns a trigger-status snapshot after a one-second settling interval. "
                 "Note: acquisition does not complete until a trigger occurs — "
                 "call stop or check trigger status before reading measurements. "
                 "Do not call concurrently with any other rigol tool."
@@ -422,12 +467,24 @@ async def list_tools() -> list[types.Tool]:
 
 
 async def call_tool(name: str, arguments: dict) -> list[types.ContentBlock]:
+    # Honour cancellation already pending before handing a job to the worker.
+    await asyncio.sleep(0)
+    if _worker is None or _worker_users == 0:
+        raise RuntimeError("Instrument worker is not running")
+    # Cancellation propagates to the concurrent Future: queued tools are skipped,
+    # while a running tool keeps its place until all instrument work is complete.
+    return await asyncio.wrap_future(_worker.submit(_dispatch_tool, name, arguments))
+
+
+async def _dispatch_tool(name: str, arguments: dict) -> list[types.ContentBlock]:
+    """Execute a complete tool on the instrument thread."""
     global _last_call_time
     if name == "disconnect":
         # Deliberately avoid _call: it would open a scope just to disconnect it.
         async with _scope_lock:
             result = disconnect_scope()
-            _last_call_time = time.monotonic()
+            # Disconnect must not erase a preceding screenshot's recovery deadline.
+            _last_call_time = max(_last_call_time, time.monotonic())
         return [types.TextContent(type="text", text=json.dumps(result, indent=2))]
     if name == "get_acquisition_info":
         result = await _call(get_acquisition_info)
@@ -524,13 +581,15 @@ async def call_tool(name: str, arguments: dict) -> list[types.ContentBlock]:
 
     if name == "set_trigger":
         level = arguments.get("level")
-        await _call(
+        warnings = await _call(
             set_trigger,
             source=arguments.get("source"),
             slope=arguments.get("slope"),
             level=float(level) if level is not None else None,
         )
         state = await _call(get_scope_state)
+        if warnings:
+            state["trigger"]["warnings"] = warnings
         return [types.TextContent(type="text", text=json.dumps(state["trigger"], indent=2))]
 
     if name == "measure":
@@ -626,6 +685,7 @@ async def _handle_call_tool(
 
 server = Server(
     "rigol-mcp",
+    lifespan=_instrument_lifespan,
     on_list_tools=_handle_list_tools,
     on_call_tool=_handle_call_tool,
     instructions=(
@@ -643,13 +703,220 @@ server = Server(
 )
 
 
-def main() -> None:
-    asyncio.run(_run())
+# --- Transports ---------------------------------------------------------------------
+#
+# stdio (default): started by the MCP client. http: a long-lived service serving MCP over
+# streamable HTTP at /mcp, e.g. on a lab host next to the scope. HTTP support is imported
+# lazily so stdio users are unaffected by the extra dependencies.
+
+_LOOPBACK = {"127.0.0.1", "localhost", "::1"}
+_WILDCARD = {"0.0.0.0", "::", ""}
+# Windows Proactor socket resets can skip transport cleanup and hang HTTP shutdown.
+_HTTP_LOOP = "asyncio:SelectorEventLoop" if sys.platform == "win32" else "auto"
+
+
+def _host_patterns(hosts) -> list[str]:
+    """Host header patterns (any port) for the given names or addresses."""
+    patterns = []
+    for host in hosts:
+        host = host.strip().lower()
+        if not host:
+            continue
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"  # IPv6 literal, as it appears in a Host header
+        patterns += [host, f"{host}:*"]  # without a port (80/443) and with any port
+    return patterns
+
+
+def dns_rebinding_settings(bind_host: str, extra_hosts=()):
+    """Host/Origin checks for a server that runs without a token.
+
+    Without a token, a web page in a browser on the same machine could reach the server
+    through DNS rebinding (its own name resolving to 127.0.0.1), so only requests addressed
+    to the loopback names, the bind address and any extra names are accepted. With a token
+    this isn't needed: the page can't know it, and a reverse proxy in front may pass any Host.
+    """
+    from mcp.server.transport_security import TransportSecuritySettings
+
+    names = set(_LOOPBACK) | set(extra_hosts)
+    if bind_host not in _WILDCARD:
+        names.add(bind_host)
+    hosts = _host_patterns(sorted(names))
+    return TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=hosts,
+        allowed_origins=[f"http://{h}" for h in hosts] + [f"https://{h}" for h in hosts],
+    )
 
 
 async def _run() -> None:
     async with stdio_server() as (read_stream, write_stream):
         await server.run(read_stream, write_stream, server.create_initialization_options())
+
+
+def _require_bearer(app, token: str):
+    """ASGI wrapper that rejects requests without ``Authorization: Bearer <token>``."""
+    expected = token.encode()
+
+    def authorized(header: bytes) -> bool:
+        scheme, _, credentials = header.partition(b" ")
+        # The scheme is case-insensitive (RFC 7235); the token is compared in constant time.
+        return scheme.lower() == b"bearer" and hmac.compare_digest(credentials.strip(), expected)
+
+    async def wrapped(scope, receive, send):
+        if scope["type"] == "http":
+            provided = dict(scope["headers"]).get(b"authorization", b"")
+            if not authorized(provided):
+                await send({
+                    "type": "http.response.start",
+                    "status": 401,
+                    "headers": [(b"content-type", b"text/plain"), (b"www-authenticate", b"Bearer")],
+                })
+                await send({"type": "http.response.body", "body": b"Unauthorized\n"})
+                return
+        await app(scope, receive, send)
+
+    return wrapped
+
+
+def _normalize_host_headers(app):
+    """Match Host/Origin values against the SDK's lowercase allowlists."""
+    async def wrapped(scope, receive, send):
+        if scope["type"] == "http":
+            # The SDK compares header values case-sensitively. Hosts and origin
+            # schemes are case-insensitive; an Origin has no path component.
+            scope = dict(scope, headers=[
+                (name, value.lower() if name in (b"host", b"origin") else value)
+                for name, value in scope["headers"]
+            ])
+        await app(scope, receive, send)
+
+    return wrapped
+
+
+class _ASGIEndpoint:
+    """Wrap an ASGI callable so Starlette's Route treats it as an app, not a view."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        await self.app(scope, receive, send)
+
+
+def build_http_app(token: str | None = None, bind_host: str = "127.0.0.1", extra_hosts=()):
+    """Starlette app serving the MCP server over streamable HTTP at ``/mcp``.
+
+    Without a token, requests must be addressed to a loopback name, the bind address or one
+    of ``extra_hosts`` (DNS-rebinding protection, see ``dns_rebinding_settings``).
+    """
+    from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
+    from starlette.applications import Starlette
+    from starlette.routing import Route
+
+    security = None if token else dns_rebinding_settings(bind_host, extra_hosts)
+    session_manager = StreamableHTTPSessionManager(app=server, security_settings=security)
+    handler = session_manager.handle_request
+    if token:
+        handler = _require_bearer(handler, token)
+    else:
+        handler = _normalize_host_headers(handler)
+
+    @asynccontextmanager
+    async def lifespan(_app):
+        # SDK v2 holds the server lifespan for the entire HTTP service.
+        async with session_manager.run():
+            yield
+
+    return Starlette(routes=[Route("/mcp", endpoint=_ASGIEndpoint(handler))], lifespan=lifespan)
+
+
+def check_http_exposure(host: str, token: str | None, allow_no_auth: bool) -> None:
+    """Refuse to expose scope control on the network without a token."""
+    if host not in _LOOPBACK and not token and not allow_no_auth:
+        raise SystemExit(
+            f"Refusing to serve on {host} without authentication: anyone on the network could "
+            "control the oscilloscope. Set RIGOL_MCP_TOKEN (clients send it as "
+            "'Authorization: Bearer <token>'), or pass --allow-no-auth if you really mean it."
+        )
+
+
+def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    env = os.environ
+    parser = argparse.ArgumentParser(prog="rigol-mcp", description="Rigol oscilloscope MCP server")
+    parser.add_argument(
+        "--transport",
+        choices=["stdio", "http", "https"],
+        default=env.get("RIGOL_MCP_TRANSPORT", "stdio"),
+        help="stdio (default), http, or https (requires a certificate and key); HTTP modes serve /mcp",
+    )
+    parser.add_argument("--host", default=env.get("RIGOL_MCP_HOST", "127.0.0.1"))
+    parser.add_argument("--port", type=int, default=int(env.get("RIGOL_MCP_PORT", "8000")))
+    parser.add_argument(
+        "--ssl-certfile",
+        default=env.get("RIGOL_MCP_SSL_CERTFILE") or None,
+        help="PEM certificate chain for HTTPS (requires --ssl-keyfile and an HTTP transport)",
+    )
+    parser.add_argument(
+        "--ssl-keyfile",
+        default=env.get("RIGOL_MCP_SSL_KEYFILE") or None,
+        help="unencrypted PEM private key for HTTPS (requires --ssl-certfile)",
+    )
+    parser.add_argument(
+        "--allow-no-auth",
+        action="store_true",
+        default=env.get("RIGOL_MCP_ALLOW_NO_AUTH", "").strip().lower() in ("1", "true", "yes", "on"),
+        help="allow serving on a non-loopback address without RIGOL_MCP_TOKEN",
+    )
+    parser.add_argument(
+        "--allowed-hosts",
+        default=env.get("RIGOL_MCP_ALLOWED_HOSTS", ""),
+        help="without a token: extra host names clients may use in the URL (comma-separated)",
+    )
+    args = parser.parse_args(argv)
+    if args.transport == "https" or args.ssl_certfile is not None or args.ssl_keyfile is not None:
+        if not args.ssl_certfile or not args.ssl_keyfile:
+            parser.error(
+                "HTTPS requires both --ssl-certfile and --ssl-keyfile "
+                "(or their RIGOL_MCP_SSL_* variables)"
+            )
+        if args.transport not in {"http", "https"}:
+            parser.error("TLS certificate/key settings require --transport http or https")
+    return args
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = _parse_args(argv)
+    if args.transport == "stdio":
+        asyncio.run(_run())
+        return
+
+    import uvicorn
+
+    token = os.environ.get("RIGOL_MCP_TOKEN") or None
+    check_http_exposure(args.host, token, args.allow_no_auth)
+    tls_options = {}
+    if args.ssl_certfile:
+        try:
+            # Validate before starting the service. An explicit empty password prevents
+            # OpenSSL from prompting on stdin if an encrypted key is supplied.
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.load_cert_chain(args.ssl_certfile, args.ssl_keyfile, password="")
+        except (OSError, ValueError) as exc:
+            raise SystemExit(
+                f"Cannot load TLS certificate/key (unencrypted PEM key required): {exc}"
+            ) from exc
+        tls_options = {
+            "ssl_certfile": args.ssl_certfile,
+            "ssl_keyfile": args.ssl_keyfile,
+            "ssl_keyfile_password": "",
+        }
+    extra_hosts = [h for h in args.allowed_hosts.split(",") if h.strip()]
+    if not token:
+        allowed = ", ".join(dns_rebinding_settings(args.host, extra_hosts).allowed_hosts)
+        print(f"No token set: accepting requests addressed to {allowed}", file=sys.stderr)
+    app = build_http_app(token, bind_host=args.host, extra_hosts=extra_hosts)
+    uvicorn.run(app, host=args.host, port=args.port, loop=_HTTP_LOOP, log_level="info", **tls_options)
 
 
 if __name__ == "__main__":

@@ -8,8 +8,10 @@ version = "0.1.0"
 description = "MCP server for Rigol DS1000Z oscilloscope over LAN"
 requires-python = ">=3.11"
 dependencies = [
+    "anyio>=4.5",           # shield worker shutdown from MCP request cancellation
     "mcp[cli]>=2.3.0,<3",
     "jsonschema>=4.20.0",   # validate tool arguments before invoking instrument handlers
+    "uvicorn>=0.36.0",     # custom event-loop factory for HTTP serving on Windows
     "pyvisa>=1.14.0",
     "pyvisa-py>=0.7.0",
     "pyusb>=1.2.0",          # USBTMC transport for pyvisa-py (pure-Python; installs anywhere)
@@ -31,6 +33,7 @@ dependencies = [
 test = [
     "pytest>=8.0",
     "pytest-asyncio>=0.23",
+    "trustme>=1.2",          # temporary certificate authorities for HTTPS integration tests
 ]
 
 [project.scripts]

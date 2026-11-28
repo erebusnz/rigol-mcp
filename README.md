@@ -1,6 +1,6 @@
 # rigol-mcp
 
-MCP server for controlling **Rigol DS1000Z and DHO series oscilloscopes** over LAN or USB. Exposes the scope as a set of tools that Claude (or any MCP client) can call to take measurements, configure the instrument, and capture screenshots — entirely through natural language.
+MCP server for controlling **Rigol DS1000Z, DHO, and MHO900/MHO98 oscilloscopes** over LAN or USB. Exposes the scope as a set of tools that Claude (or any MCP client) can call to take measurements, configure the instrument, and capture screenshots — entirely through natural language.
 
 ![Scope](media/example.png)
 
@@ -12,26 +12,19 @@ Unknown signal (square wave into LCR trap), wrong channel enabled, invalid timeb
 
 ## Supported Hardware
 
-**Rigol DS1000Z / MSO1000Z series (8-bit):**
+Support is selected by exact model name and covers analog channels.
 
-| Model | Channels | Notes |
+| Rigol series | Analog channels | Implemented support |
 |---|---|---|
-| DS1054Z | 4 analog | Most common, 50 MHz |
-| DS1074Z | 4 analog | 70 MHz |
-| DS1074Z-S | 4 analog + signal gen | |
-| DS1104Z | 4 analog | 100 MHz |
-| DS1104Z-S | 4 analog + signal gen | |
-| MSO1054Z | 4 analog + 16 digital | MSO variant |
-| MSO1074Z | 4 analog + 16 digital | |
-| MSO1104Z | 4 analog + 16 digital | |
+| DS1000Z / MSO1000Z | 4 | Control, measurements, screenshots, screen waveforms, and RAW acquisition export |
+| DHO800 / DHO900 / DHO1000 / DHO1000U / DHO4000 | 2 or 4 | Control, measurements, screenshots, and screen waveforms |
+| DS2000A / MSO2000A | 2 | Model and channel information only |
+| MHO900 / MHO98 | 4 | Control, measurements, screenshots, screen waveforms, and acquisition information |
+| MHO2000 | 4 | Model and channel information only |
+| DHO5000 / MHO5000 / MSO/DS9000 | 2, 4, 6, or 8 | Model and channel information only |
 
-**Rigol DHO series (12-bit):**
-
-| Model | Channels | Notes |
-|---|---|---|
-| DHO924S | 4 analog + signal gen | 250 MHz |
-
-Other DHO models (DHO900/1000/4000 families) likely work with the same SCPI dialect but are not verified.
+See [hardware support](docs/hardware-support.md) for exact models, manufacturer
+references, and hardware tests.
 
 The scope connects either over your **local network via Ethernet** (rear panel RJ45) or over **USB** (rear panel USB-B device port). LAN is the default; USB is used when `RIGOL_USB` is set (see [Configuration](#configuration)). USB transport has been validated on DS1000Z; DHO support has so far been validated over LAN only.
 
@@ -39,7 +32,7 @@ The scope connects either over your **local network via Ethernet** (rear panel R
 
 - Python 3.11+
 - [uv](https://docs.astral.sh/uv/)
-- A Rigol DS1000Z (LAN or USB) or DHO series scope (LAN) connected to your computer
+- A supported Rigol scope connected to your computer
 - For LAN: SCPI over TCP/IP enabled on the scope (on by default)
 - For USB: a VISA driver on the scope's USB interface — either the native USBTMC driver
   (e.g. from Rigol UltraSigma / any NI-VISA runtime) or WinUSB via Zadig
@@ -93,6 +86,8 @@ RIGOL_IP=192.168.1.123
 | `RIGOL_IP` | (required for LAN) | Scope IP address |
 | `RIGOL_USB` | (unset) | Set to `1` to connect over USB instead of LAN. The first Rigol USB scope is found automatically. |
 | `RIGOL_USB_SERIAL` | (unset) | When several Rigol scopes are on USB, pin a specific one by serial number. |
+| `RIGOL_USB_RESOURCE` | (unset) | Full Rigol USB VISA instrument address. With `RIGOL_USB=1`, disables device discovery and overrides `RIGOL_USB_SERIAL`. |
+| `RIGOL_USB_SKIP_CLEAR` | (unset) | Set to `1` to skip VISA device clear during USB connection setup and retry cleanup if that operation hangs. |
 | `RIGOL_ENABLE_SEND_RAW` | (unset) | Set to `1` to enable the `send_raw` tool (arbitrary SCPI). Off by default — see [Tools](#tools). |
 | `RIGOL_SCREENSHOT_DIR` | `screenshots/` | Directory for saved PNG screenshots |
 | `RIGOL_WAVEFORM_DIR` | `waveforms/` | Parent directory for full acquisition exports |
@@ -107,6 +102,29 @@ on USB (vendor ID `0x1AB1`) and connects to it. If more than one scope is connec
 RIGOL_USB=1
 # RIGOL_USB_SERIAL=DS1ZA000000000   # only needed if more than one scope is on USB
 ```
+
+To connect directly, copy the scope's full USB VISA instrument address from your
+VISA test panel into `RIGOL_USB_RESOURCE`:
+
+```
+RIGOL_USB=1
+RIGOL_USB_RESOURCE=USB0::0x1AB1::0x04CE::DS1ZA000000000::INSTR
+```
+
+Replace the example with your scope's actual address. A nonempty address bypasses
+VISA resource discovery on every connection and reconnect. Backend selection stays
+automatic, but each backend only attempts that address; a failed open never falls
+back to discovering another scope. `RIGOL_USB_SERIAL` is ignored in this mode.
+Leave `RIGOL_USB_RESOURCE` unset or blank to use automatic discovery. It has no
+effect on LAN connections.
+
+If the scope hangs during VISA device clear, set `RIGOL_USB_SKIP_CLEAR=1` alongside
+`RIGOL_USB=1`. This skips the server's device-clear calls when opening a USB session
+and cleaning up a failed session before reconnecting. It works with either automatic
+discovery or a direct address. Sessions are still closed during cleanup, and the
+SCPI `*CLS` command is still sent when connecting. The `idn` diagnostic reports
+whether skipping device clear is enabled. Leave the setting unset, blank, or set to
+`0`, `false`, `no`, or `off` for the usual clear behavior. LAN connections ignore it.
 
 #### Windows USB instructions
 
@@ -153,9 +171,6 @@ Works without needing drivers using the `pyvisa-py` (`@py`) backend.
   If the kernel's `usbtmc` module has already claimed the scope, unbind or blacklist it so
   `libusb` can take the interface — pyvisa-py does not detach it automatically.
 
-> USB is currently hardware-tested on Windows only; Linux/macOS use the standard `libusb`
-> setup above.
-
 ## Claude Desktop / Claude Code Setup
 
 Add to your `.mcp.json` (or Claude Desktop MCP config):
@@ -177,6 +192,29 @@ Add to your `.mcp.json` (or Claude Desktop MCP config):
 
 For **USB**, replace the `RIGOL_IP` entry in `env` with `"RIGOL_USB": "1"` (see [USB connection](#usb-connection)).
 
+## HTTP server mode
+
+Run `rigol-mcp` as a persistent server when you want to share a scope between MCP
+clients or access it from another computer. Clients connect to the server's
+`/mcp` URL using Streamable HTTP; the server connects to the scope over USB or LAN.
+Complete scope tool calls run one at a time.
+
+For a dedicated server beside the scope, we recommend a **Raspberry Pi with
+at least 1 GB of RAM**.
+
+After [configuring the scope connection](#configuration), start a local HTTP server:
+
+```sh
+uv run rigol-mcp --transport http
+```
+
+By default, it listens at `http://127.0.0.1:8000/mcp`. Configure your MCP client
+with that URL instead of a stdio launch command. Stdio remains the default transport.
+
+See [HTTP server configuration](docs/remote-operation.md) for remote access,
+authentication, client examples, and **optional HTTPS**, either directly or
+through a reverse proxy.
+
 ## Tools
 
 ### Identification & State
@@ -196,6 +234,9 @@ For **USB**, replace the `RIGOL_IP` entry in `env` with `"RIGOL_USB": "1"` (see 
 | `stop` | Stop and freeze display |
 | `single` | Arm for one trigger event, then stop |
 | `autoscale` | Auto-configure timebase, vertical scale, and trigger |
+
+`run` and `stop` confirm the requested state. `single` arms acquisition without waiting
+for a trigger; use `get_acquisition_info` to check for `STOP` before reading a completed capture.
 
 ### Configuration
 
@@ -324,28 +365,23 @@ is retained separately from the manifest error. Sample/time subranges, CSV, and 
 ## Architecture
 
 ```
-Claude / MCP client
-        │  MCP protocol (stdio)
+Codex / Claude / MCP client
+        │  MCP protocol (stdio or streamable HTTP)
 rigol_mcp.server      ← tool definitions, request routing
         │  Python function calls
 rigol_mcp.scope       ← VISA connection, SCPI command helpers
         │  SCPI over TCP/IP (port 5555) or USBTMC
-Rigol DS1000Z         ← 192.168.1.123  /  USB
+Rigol oscilloscope    ← 192.168.1.123  /  USB
 ```
 
-The VISA connection is cached across tool calls (one connection per server session) and reconnects automatically on communication errors.
-
-Scope I/O is strictly synchronous. One server lock covers each operation, including
-export transfers, restoration, and retry cleanup; disconnect takes that same lock and
-waits for the active operation to finish. There are no background scope workers or
-parallel channel downloads. Cancellation cannot interrupt an in-progress synchronous
-transfer midway through its I/O.
+The VISA connection is shared across client sessions within one server process.
+An instrument worker serializes complete tool calls, including cleanup and readback.
 
 Use `disconnect` when this server should release its cached USB/LAN access. It closes
 the session without clearing the device or changing acquisition settings, and does not
 open a connection when none exists. A later scope tool can reconnect, so avoid queuing
 more scope calls after disconnecting. This lock and disconnect apply to this server
-process only: use one active server/client for a physical instrument. They cannot
+process only: use one active server process for a physical instrument. They cannot
 prevent a separate program or another MCP server from accessing the scope.
 
 ## SCPI Transport
@@ -362,17 +398,10 @@ The two backends frame USBTMC reads differently, so block reads (waveform/screen
 ## Testing
 
 Unit tests are fully offline — the VISA layer is faked, so no instrument is required.
-Protocol tests cover MCP Python SDK v2 with both legacy initialization and the
-2026-07-28 protocol, including the installed command over stdio. Tool argument
-validation and error responses are checked before instrument access.
 
 ```bash
 uv run --extra test pytest      # or: uv sync --extra test && uv run pytest
 ```
-
-CI also performs a fresh installation without `uv.lock` and imports the server,
-so dependency versions selected by new installations are checked alongside the
-locked test environment.
 
 ## Limitations
 
