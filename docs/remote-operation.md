@@ -11,6 +11,8 @@ of RAM**. Connect the scope to the Pi over USB or LAN, install the server and it
 Python/VISA dependencies on the Pi, and leave it running while clients connect
 from other computers. For USB, follow the [Linux USB setup](../README.md#linux--macos-usb).
 
+HTTPS has been confirmed working on a Raspberry Pi 3 with the scope connected over USB.
+
 ## Start a local server
 
 Follow the [installation](../README.md#installation) instructions on the computer
