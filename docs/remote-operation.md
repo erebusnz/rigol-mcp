@@ -4,6 +4,13 @@ HTTP mode runs one persistent `rigol-mcp` server that MCP clients connect to by
 URL. The server owns the scope connection; clients only need Streamable HTTP
 support. HTTP is the default for this mode, with optional HTTPS.
 
+## Recommended server hardware
+
+For a dedicated scope server, we recommend a **Raspberry Pi with at least 1 GB
+of RAM**. Connect the scope to the Pi over USB or LAN, install the server and its
+Python/VISA dependencies on the Pi, and leave it running while clients connect
+from other computers. For USB, follow the [Linux USB setup](../README.md#linux--macos-usb).
+
 ## Start a local server
 
 Follow the [installation](../README.md#installation) instructions on the computer

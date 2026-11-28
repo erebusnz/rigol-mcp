@@ -199,6 +199,9 @@ clients or access it from another computer. Clients connect to the server's
 `/mcp` URL using Streamable HTTP; the server connects to the scope over USB or LAN.
 Complete scope tool calls run one at a time.
 
+For a dedicated server beside the scope, we recommend a **Raspberry Pi with
+at least 1 GB of RAM**.
+
 After [configuring the scope connection](#configuration), start a local HTTP server:
 
 ```sh
