@@ -285,7 +285,8 @@ currently unsupported and never falls back to the screen buffer. On DS1000Z, `AU
 memory depth is reported as a setting; actual record lengths come from RAW preambles
 rather than a presumed installed memory option. A DHO preamble describes the selected
 sample range instead of the record, so the DHO driver selects the stopped record's whole
-depth first and requires the scope to report that depth as a number.
+depth first and requires the scope to report that depth as a number (a DHO804 does, also
+with the depth set to automatic).
 
 The returned `manifest_path` identifies a JSON file beside `CHAN1.bin`, etc. Samples
 are raw ADC codes without a SCPI header: unsigned 8-bit on DS1000Z, unsigned 16-bit
