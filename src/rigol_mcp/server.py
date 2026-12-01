@@ -156,8 +156,8 @@ async def list_tools() -> list[types.Tool]:
         ),
         types.Tool(
             name="export_acquisition",
-            description="Export the complete stopped acquisition memory to uint8 binary files and a "
-                        "JSON manifest (DS1000Z). Returns paths and compact integrity/timing summaries. "
+            description="Export the complete stopped acquisition memory to binary sample files and a "
+                        "JSON manifest (DS1000Z: uint8; DHO: little-endian uint16). Returns paths and compact integrity/timing summaries. "
                         "Defaults to all enabled analog channels. Requires STOP; never stops, rearms, "
                         "enables channels, or falls back to screen data. Keep scope controls untouched "
                         "during export. Partial transfers are saved and explicitly marked incomplete.",

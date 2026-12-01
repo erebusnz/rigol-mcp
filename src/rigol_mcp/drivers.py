@@ -15,6 +15,8 @@ Drivers are stateless singletons: every method receives the live pyvisa ``scope`
 than holding a reference, so one instance per family is shared across all connections.
 """
 
+import math
+
 import pyvisa
 
 from rigol_mcp.models import capabilities_for
@@ -71,6 +73,15 @@ class ScopeDriver:
 
     name: str = "generic"
     memory_chunk_points: int = 0  # zero means full-memory export is unsupported
+    # RAW acquisition-memory sample encoding. 8-bit families transfer uint8 (BYTE);
+    # 12-bit families transfer little-endian uint16 (WORD) so no resolution is lost.
+    memory_format: str = "BYTE"
+    memory_format_code: int = 0   # the format field :WAV:PRE? reports for memory_format
+    memory_sample_bytes: int = 1
+    memory_dtype: str = "uint8"
+    # True when :WAV:PRE? reports the selected STARt/STOP range instead of the record
+    # length, so the complete range must be selected again before each preamble check.
+    preamble_tracks_selected_range: bool = False
     supports_acquisition_info: bool = False
     single_source_items: frozenset[str] = frozenset()
 
@@ -88,7 +99,12 @@ class ScopeDriver:
                                        display: bool | None, vertical: bool) -> None:
         """Check family-specific prerequisites before any configuration writes."""
 
-    def prepare_memory(self, scope, channel: str) -> None:
+    def prepare_memory(self, scope, channel: str) -> int | None:
+        """Select RAW memory transfer for ``channel``.
+
+        Returns the record length in points when the family must be told it (see
+        ``preamble_tracks_selected_range``), otherwise None: the preamble reports it.
+        """
         raise NotImplementedError(f"RAW export is unsupported for {self.name}")
 
     def read_memory_chunk(self, scope, start: int, stop: int) -> bytes:
@@ -174,30 +190,32 @@ class ScopeDriver:
         return it
 
 
-class DS1000ZDriver(ScopeDriver):
-    """Rigol DS1000Z / MSO1000Z series (8-bit)."""
+class RawMemoryTransfer:
+    """RAW acquisition-memory transfer shared by families that implement it.
 
-    name = "DS1000Z"
-    memory_chunk_points = 250_000
-    supports_acquisition_info = True
-    single_source_items = _COMMON_SINGLE_SOURCE_ITEMS | {"VARIANCE"}
+    Mixed into a :class:`ScopeDriver`; the sample encoding comes from its
+    ``memory_format`` attributes.
+    """
 
-    def prepare_memory(self, scope, channel: str) -> None:
+    def prepare_memory(self, scope, channel: str) -> int | None:
         from rigol_mcp.scope import check_scpi_error
+        fmt = self.memory_format
         scope.write(f":WAV:SOUR {channel}")
         scope.write(":WAV:MODE RAW")
-        scope.write(":WAV:FORM BYTE")
+        scope.write(f":WAV:FORM {fmt}")
         scope.write(":WAV:STAR 1")
         if err := check_scpi_error(scope):
-            raise RuntimeError(f"Cannot select RAW/BYTE acquisition memory: {err}")
+            raise RuntimeError(f"Cannot select RAW/{fmt} acquisition memory: {err}")
         if (scope.query(":WAV:MODE?").strip() != "RAW"
-                or scope.query(":WAV:FORM?").strip() != "BYTE"
+                or scope.query(":WAV:FORM?").strip() != fmt
                 or scope.query(":WAV:SOUR?").strip() != channel):
-            raise RuntimeError("Scope did not accept RAW/BYTE/source; screen fallback is forbidden")
+            raise RuntimeError(f"Scope did not accept RAW/{fmt}/source; screen fallback is forbidden")
+        return None
 
     def read_memory_chunk(self, scope, start: int, stop: int) -> bytes:
         from rigol_mcp.scope import _read_definite_block, check_scpi_error
-        if not 1 <= stop - start + 1 <= self.memory_chunk_points or start < 1:
+        samples = stop - start + 1
+        if not 1 <= samples <= self.memory_chunk_points or start < 1:
             raise ValueError("Invalid acquisition-memory chunk range")
         scope.write(f":WAV:STAR {start}")
         scope.write(f":WAV:STOP {stop}")
@@ -206,14 +224,26 @@ class DS1000ZDriver(ScopeDriver):
         if (int(scope.query(":WAV:STAR?")) != start
                 or int(scope.query(":WAV:STOP?")) != stop):
             raise RuntimeError(f"Scope clamped sample range {start}:{stop}")
+        expected_bytes = samples * self.memory_sample_bytes
         try:
             scope.write(":WAV:DATA?")
-            data = _read_definite_block(scope, expected_length=stop - start + 1)
+            data = _read_definite_block(scope, expected_length=expected_bytes)
         except (pyvisa.errors.VisaIOError, OSError, ValueError) as exc:
             raise MemoryTransferError(f"Binary transfer {start}:{stop} failed: {exc}") from exc
-        if len(data) != stop - start + 1:
-            raise RuntimeError(f"Truncated chunk {start}:{stop}: received {len(data)} samples")
+        if len(data) != expected_bytes:
+            raise RuntimeError(f"Truncated chunk {start}:{stop}: received "
+                               f"{len(data) // self.memory_sample_bytes} samples")
         return data
+
+
+class DS1000ZDriver(RawMemoryTransfer, ScopeDriver):
+    """Rigol DS1000Z / MSO1000Z series (8-bit)."""
+
+    name = "DS1000Z"
+    memory_chunk_points = 250_000
+    supports_acquisition_info = True
+    single_source_items = _COMMON_SINGLE_SOURCE_ITEMS | {"VARIANCE"}
+
     two_source_items = frozenset({"RDELAY", "FDELAY", "RPHASE", "FPHASE"})
 
     def screenshot_query(self) -> str:
@@ -304,11 +334,39 @@ class ModernRigolDriver(ScopeDriver):
         scope.write(f":MEASure:STATistic:ITEM {','.join((item, *sources))}")
 
 
-class DHODriver(ModernRigolDriver):
-    """Registered DHO800/900/1000/1000U/4000 models."""
+class DHODriver(RawMemoryTransfer, ModernRigolDriver):
+    """Registered DHO800/900/1000/1000U/4000 models (12-bit)."""
 
     name = "DHO"
     single_source_items = _COMMON_SINGLE_SOURCE_ITEMS | {"VARIANCE"}
+    supports_acquisition_info = True
+    # RAW export verified on DHO804 firmware 00.01.01 over LAN (docs/hardware-support.md).
+    memory_chunk_points = 250_000
+    memory_format = "WORD"
+    memory_format_code = 1
+    memory_sample_bytes = 2
+    memory_dtype = "<u2"
+    preamble_tracks_selected_range = True
+
+    def prepare_memory(self, scope, channel: str) -> int:
+        from rigol_mcp.scope import check_scpi_error
+        super().prepare_memory(scope, channel)
+        # The DHO preamble describes the selected STARt/STOP range, not the record.
+        # Select the stopped acquisition's whole depth before the preamble is read.
+        raw_depth = scope.query(":ACQ:MDEP?").strip()
+        try:
+            depth = float(raw_depth)
+        except ValueError:
+            raise RuntimeError(f"Cannot determine stopped DHO memory depth: {raw_depth!r}") from None
+        if not math.isfinite(depth) or not depth.is_integer() or depth < 1:
+            raise RuntimeError(f"Invalid stopped DHO memory depth: {raw_depth!r}")
+        points = int(depth)
+        scope.write(f":WAV:STOP {points}")
+        if err := check_scpi_error(scope):
+            raise RuntimeError(f"Cannot select the complete DHO memory range: {err}")
+        if int(scope.query(":WAV:STAR?")) != 1 or int(scope.query(":WAV:STOP?")) != points:
+            raise RuntimeError(f"Scope did not select the complete {points}-point DHO record")
+        return points
 
 
 class MHO900Driver(ModernRigolDriver):

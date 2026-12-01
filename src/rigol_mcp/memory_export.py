@@ -1,4 +1,4 @@
-"""Frozen acquisition export: streamed uint8 files and a self-describing manifest.
+"""Frozen acquisition export: streamed binary sample files and a self-describing manifest.
 
 Only validated, contiguous chunks are committed. No acquisition control commands
 are sent, and a failed transfer is never retried against a potentially different record.
@@ -70,7 +70,7 @@ def get_acquisition_info(scope) -> dict:
     return result
 
 
-def _preamble(scope) -> dict:
+def _preamble(scope, driver) -> dict:
     raw = scope.query(":WAV:PRE?").strip()
     fields = raw.split(",")
     if len(fields) != 10:
@@ -79,10 +79,10 @@ def _preamble(scope) -> dict:
             "xreference", "yincrement", "yorigin", "yreference")
     pre = dict(zip(keys, map(float, fields)))
     if (not all(math.isfinite(v) for v in pre.values())
-            or pre["format"] != 0 or pre["type"] != 2
+            or pre["format"] != driver.memory_format_code or pre["type"] != 2
             or pre["points"] < 1 or not pre["points"].is_integer()
             or pre["xincrement"] <= 0 or pre["yincrement"] <= 0):
-        raise ValueError(f"Invalid RAW BYTE preamble: {raw!r}")
+        raise ValueError(f"Invalid RAW {driver.memory_format} preamble: {raw!r}")
     pre["points"] = int(pre["points"])
     pre["raw"] = raw
     return pre
@@ -132,15 +132,15 @@ def _export_acquisition(scope, channels=None, output_dir=None) -> dict:
     folder = Path(tempfile.mkdtemp(prefix="acquisition-", dir=root))
     manifest_path = folder / "manifest.json"
     manifest = {
-        "schema_version": 1, "source": "acquisition_memory", "transfer_format": "BYTE",
-        "dtype": "uint8", "export_started_at": datetime.now(timezone.utc).isoformat(),
+        "schema_version": 1, "source": "acquisition_memory", "transfer_format": driver.memory_format,
+        "dtype": driver.memory_dtype, "export_started_at": datetime.now(timezone.utc).isoformat(),
         "acquisition_timestamp": None, "acquisition": info, "complete": False,
         "requested_channels": channels, "requested_range": "complete_record",
         "channels": {}, "warnings": [
             "Acquisition timestamp and completion history are unavailable; STOP and RAW metadata "
             "are checked. Do not operate the scope during export."],
         "time_formula": "xorigin + (zero_based_sample_index - xreference) * xincrement",
-        "value_formula": "(uint8_sample - yorigin - yreference) * yincrement",
+        "value_formula": f"(uint{8 * driver.memory_sample_bytes}_sample - yorigin - yreference) * yincrement",
         "probe_scaling_applied": True,
     }
 
@@ -160,8 +160,10 @@ def _export_acquisition(scope, channels=None, output_dir=None) -> dict:
     try:
         # Read every preamble before transferring any samples.
         for ch in channels:
-            driver.prepare_memory(scope, ch)
-            pre = _preamble(scope)
+            record_points = driver.prepare_memory(scope, ch)
+            pre = _preamble(scope, driver)
+            if record_points is not None and pre["points"] != record_points:
+                raise RuntimeError(f"{ch}: preamble does not describe the complete record")
             cfg = dict(info["settings"]["channels"][ch])
             cfg["units"] = scope.query(f":{ch}:UNIT?").strip()
             manifest["channels"][ch] = {
@@ -182,7 +184,7 @@ def _export_acquisition(scope, channels=None, output_dir=None) -> dict:
         save()
         for ch, meta in manifest["channels"].items():
             driver.prepare_memory(scope, ch)
-            if _preamble(scope) != meta["preamble"]:
+            if _preamble(scope, driver) != meta["preamble"]:
                 raise RuntimeError(f"{ch}: preamble changed before transfer")
             with (folder / meta["file"]).open("wb") as output:
                 for start in range(1, meta["expected_points"] + 1, driver.memory_chunk_points):
@@ -191,14 +193,16 @@ def _export_acquisition(scope, channels=None, output_dir=None) -> dict:
                     data = driver.read_memory_chunk(scope, start, stop)
                     output.write(data)
                     output.flush()
-                    meta["points"] += len(data)
+                    meta["points"] += len(data) // driver.memory_sample_bytes
                     meta["chunks"] += 1
                     meta["exported_range"] = [1, meta["points"]]  # inclusive SCPI indices
                     meta["duration_s"] = (meta["points"] - 1) * meta["time_increment_s"]
                     save()
-            if (folder / meta["file"]).stat().st_size != meta["points"]:
+            if (folder / meta["file"]).stat().st_size != meta["points"] * driver.memory_sample_bytes:
                 raise RuntimeError(f"{ch}: file sample count mismatch")
-            if _preamble(scope) != meta["preamble"]:
+            if driver.preamble_tracks_selected_range:
+                driver.prepare_memory(scope, ch)  # reselect the whole record after the last chunk
+            if _preamble(scope, driver) != meta["preamble"]:
                 raise RuntimeError(f"{ch}: preamble changed during transfer")
             meta["complete"] = True
         _require_stopped(scope)
