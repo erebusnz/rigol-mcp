@@ -309,7 +309,7 @@ path = Path("waveforms/acquisition-EXAMPLE/manifest.json")  # use returned manif
 manifest = json.loads(path.read_text(encoding="utf-8"))
 assert manifest["complete"], manifest.get("error")
 channel = manifest["channels"]["CHAN1"]
-codes = np.fromfile(path.parent / channel["file"], dtype=np.uint8)
+codes = np.fromfile(path.parent / channel["file"], dtype=manifest["dtype"])
 assert codes.size == channel["points"]
 p = channel["preamble"]
 times_s = p["xorigin"] + (np.arange(codes.size) - p["xreference"]) * p["xincrement"]
@@ -413,7 +413,7 @@ uv run --extra test pytest      # or: uv sync --extra test && uv run pytest
 
 - USB driver setup is platform-specific: **Windows** needs WinUSB (via Zadig) or NI-VISA/UltraSigma; **Linux** needs `libusb` access (a udev rule) or NI-VISA; **macOS** typically works through `libusb` with no setup. The server auto-detects the backend — see [USB connection](#usb-connection). LAN needs no driver setup on any platform.
 - No support for math channels, digital channels (MSO), or protocol decode in the current tools yet — use `send_raw` for those
-- `get_waveform` uses the NORMAL screen buffer; `export_acquisition` supports full RAW memory on DS1000Z only. Hardware validation against a calibrated signal remains necessary for absolute time/voltage accuracy.
+- `get_waveform` uses the NORMAL screen buffer. `export_acquisition` reads RAW acquisition memory on DS1000Z and supported DHO models. Hardware validation against a calibrated signal remains necessary for absolute time/voltage accuracy.
 
 ## License
 
