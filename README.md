@@ -257,11 +257,11 @@ about 0.3 s, so the first reading is taken after a short pause.
 
 `set_trigger_options` and `set_acquisition` change only the settings given, check every
 argument before the first write, and read each setting back. The readback is the
-confirmation: a DHO804 ignores a memory depth it cannot give and limits an out-of-range
-holdoff without an entry in its error queue. A value the scope did not take is returned as
-an error that names what the scope kept. Memory depth is `AUTO`, a number of points, or a
-value such as `10k` or `1M`; which depths exist depends on the model, the channels in use
-and the timebase. The average count is a power of two from 2 to 65536.
+confirmation: a DHO804 replaces a memory depth above what it can give with the deepest
+available one, and limits an out-of-range holdoff, without an entry in its error queue. A
+value the scope did not take is returned as an error that names what the scope is set to. Memory depth is `AUTO`, a number of points, or a
+value such as `10k` or `1M`; which depths exist depends on the model, the channels in use,
+the acquisition type and the timebase. The average count is a power of two from 2 to 65536.
 
 ### Measurement
 

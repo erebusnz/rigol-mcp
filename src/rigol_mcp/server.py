@@ -314,9 +314,9 @@ async def list_tools() -> list[types.Tool]:
                 "acquisition_type: NORM, PEAK (peak detect) or AVER (average). "
                 "averages: a power of two from 2 to 65536; used when the type is AVER. "
                 "memory_depth: AUTO, a number of points, or a value such as 10k, 1M or 25M. Which "
-                "depths exist depends on the model, the channels in use and the timebase. "
-                "Only the given settings change. Each is read back from the scope; a value the scope "
-                "did not take is an error that names what the scope kept. "
+                "depths exist depends on the model, the channels in use, the acquisition type and the "
+                "timebase. Only the given settings change. Each is read back from the scope; a value "
+                "the scope did not take is an error that names what the scope is set to. "
                 "Returns type, averages, memory depth and sample rate. DHO series only. "
                 "Do not call concurrently with any other rigol tool."
             ),

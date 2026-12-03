@@ -1,8 +1,9 @@
 """Trigger options, acquisition settings and waiting for a trigger.
 
 The fake scope behaves as a DHO804 (firmware 00.01.01) did on the bench: a memory depth
-it cannot give and a holdoff beyond its range are changed or ignored without an error,
-and an invalid average count is replaced by 2 with error -200.
+above what it can give is replaced by the deepest available one and a holdoff beyond its
+range by the limit, both without an error; an invalid average count is replaced by 2 with
+error -200.
 """
 
 import json
@@ -39,7 +40,9 @@ class SettingsScope(FakeScope):
                 self.state[key] = "7.8125E+05"
             elif value in DEPTHS:
                 self.state[key] = f"{DEPTHS[value]:.4E}"
-            elif value != "50M":            # 50M is ignored without an error
+            elif value == "50M":            # more than it has: the deepest available, no error
+                self.state[key] = "2.5000E+07"
+            else:
                 self.errors.append('-222,"Data out of range"')
         elif key == ":ACQuire:AVERages":
             count = int(value)
@@ -140,9 +143,9 @@ def test_auto_depth_reports_what_the_scope_chose():
     assert acq.set_acquisition(SettingsScope(), memory_depth="AUTO")["memory_depth_points"] == 781250.0
 
 
-def test_depth_the_scope_ignores_without_an_error_is_an_error():
+def test_depth_the_scope_replaces_without_an_error_is_an_error():
     scope = SettingsScope()
-    with pytest.raises(RuntimeError, match="requested 50M, the scope reads 1.0000E\\+04"):
+    with pytest.raises(RuntimeError, match="requested 50M, the scope is now at 2.5000E\\+07 points"):
         acq.set_acquisition(scope, memory_depth="50M")
 
 

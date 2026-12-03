@@ -2,9 +2,10 @@
 and waiting for a trigger.
 
 Every setter validates its arguments before the first write and reads each setting back.
-The readback is the confirmation: on a DHO804 (firmware 00.01.01) a memory depth the scope
-cannot give and a holdoff beyond its range are changed or ignored without an entry in the
-error queue, and an invalid average count is replaced by 2.
+The readback is the confirmation: on a DHO804 (firmware 00.01.01) a memory depth above what
+the scope can give is replaced by the deepest one available, and a holdoff beyond its range
+by the limit, both without an entry in the error queue; an invalid average count is
+replaced by 2.
 """
 
 import math
@@ -143,8 +144,8 @@ def set_acquisition(scope, acquisition_type: str | None = None, averages: int | 
     """Set the acquisition type, the average count and the memory depth; return the readbacks.
 
     ``memory_depth`` is AUTO, a number of points, or a value such as 10k or 1M. Which depths
-    exist depends on the model, the channels in use and the timebase; a depth the scope
-    does not take is reported as an error, with the depth it kept.
+    exist depends on the model, the channels in use, the acquisition type and the timebase;
+    a depth the scope does not take is reported as an error, with the depth it is at.
     """
     driver = _driver(scope)
     if acquisition_type is None and averages is None and memory_depth is None:
@@ -184,8 +185,8 @@ def set_acquisition(scope, acquisition_type: str | None = None, averages: int | 
         observed = _await(scope, ":ACQuire:MDEPth?", same)
         if not same(observed):
             raise RuntimeError(f"Memory depth readback mismatch: requested {_depth_token(points)}, the scope "
-                               f"reads {observed}. The depth is not available with the present channels "
-                               f"and timebase, or not on this model.")
+                               f"is now at {observed} points. The requested depth is not available with "
+                               f"the present channels, acquisition type and timebase, or not on this model.")
     elif memory_depth is not None:
         time.sleep(_STATUS_SETTLE)   # AUTO has no value to wait for
     return {
