@@ -72,6 +72,10 @@ class ScopeDriver:
     name: str = "generic"
     memory_chunk_points: int = 0  # zero means full-memory export is unsupported
     supports_acquisition_info: bool = False
+    # Trigger sweep/holdoff/coupling, acquisition type/averages/depth, waiting for a trigger
+    supports_acquisition_settings: bool = False
+    holdoff_range_s: tuple[float, float] = (0.0, 0.0)
+    max_averages: int = 0
     single_source_items: frozenset[str] = frozenset()
 
     def acquisition_info(self, scope) -> dict:
@@ -309,6 +313,10 @@ class DHODriver(ModernRigolDriver):
 
     name = "DHO"
     single_source_items = _COMMON_SINGLE_SOURCE_ITEMS | {"VARIANCE"}
+    # DHO800/900 programming guide 3.3 and 3.27; verified on a DHO804, firmware 00.01.01
+    supports_acquisition_settings = True
+    holdoff_range_s = (8e-9, 10.0)
+    max_averages = 65536
 
 
 class MHO900Driver(ModernRigolDriver):

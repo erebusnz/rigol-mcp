@@ -29,6 +29,7 @@ from mcp.server.stdio import stdio_server
 
 from rigol_mcp.waveform_analysis import describe_waveform as _describe_waveform
 from rigol_mcp.memory_export import get_acquisition_info, export_acquisition
+from rigol_mcp.acquisition_settings import set_acquisition, set_trigger_options, wait_for_trigger
 from rigol_mcp.models import ANALOG_CHANNELS
 from rigol_mcp.worker import InstrumentWorker
 from rigol_mcp.scope import (
@@ -279,6 +280,71 @@ async def list_tools() -> list[types.Tool]:
                     "source": {"type": "string", "description": "Trigger source, e.g. CHAN1"},
                     "slope":  {"type": "string", "enum": ["POS", "NEG", "RFAL"]},
                     "level":  {"type": ["number", "string"], "description": "Trigger level in volts"},
+                },
+                "required": [],
+            },
+        ),
+        types.Tool(
+            name="set_trigger_options",
+            description=(
+                "Set how the trigger behaves, for any trigger type. "
+                "sweep: AUTO (keeps acquiring without a trigger) or NORM (acquires only on a trigger); "
+                "arm a single capture with the single tool instead. "
+                "holdoff_s: time after a trigger before the next one is accepted, in seconds. "
+                "coupling: AC, DC, LFR (low-frequency reject) or HFR (high-frequency reject). "
+                "Only the given settings change. Each is read back from the scope; a value the scope "
+                "changed or refused is an error. Setting the sweep does not start a stopped scope. "
+                "Returns sweep, holdoff, coupling and the trigger status. DHO series only. "
+                "Do not call concurrently with any other rigol tool."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "sweep":     {"type": "string", "enum": ["AUTO", "NORM"]},
+                    "holdoff_s": {"type": ["number", "string"], "description": "Holdoff in seconds, e.g. 0.001"},
+                    "coupling":  {"type": "string", "enum": ["AC", "DC", "LFR", "HFR"]},
+                },
+                "required": [],
+            },
+        ),
+        types.Tool(
+            name="set_acquisition",
+            description=(
+                "Set how samples are acquired. "
+                "acquisition_type: NORM, PEAK (peak detect) or AVER (average). "
+                "averages: a power of two from 2 to 65536; used when the type is AVER. "
+                "memory_depth: AUTO, a number of points, or a value such as 10k, 1M or 25M. Which "
+                "depths exist depends on the model, the channels in use and the timebase. "
+                "Only the given settings change. Each is read back from the scope; a value the scope "
+                "did not take is an error that names what the scope kept. "
+                "Returns type, averages, memory depth and sample rate. DHO series only. "
+                "Do not call concurrently with any other rigol tool."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "acquisition_type": {"type": "string", "enum": ["NORM", "PEAK", "AVER"]},
+                    "averages":         {"type": ["integer", "string"], "description": "2, 4, 8, ... 65536"},
+                    "memory_depth":     {"type": ["string", "number"], "description": "AUTO, 10k, 1M, or points"},
+                },
+                "required": [],
+            },
+        ),
+        types.Tool(
+            name="wait_for_trigger",
+            description=(
+                "Wait until the running scope reports a trigger (status TD), for at most timeout_s "
+                "seconds (default 5, at most 120). Returns triggered (true or false), the last trigger "
+                "status and the time waited. No trigger within the time is a result, not an error: "
+                "WAIT (normal sweep) or AUTO (auto sweep) means the scope runs without a trigger. "
+                "A stopped scope is reported at once. Use after changing the signal or the trigger "
+                "settings and before measuring. DHO series only. "
+                "Do not call concurrently with any other rigol tool."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "timeout_s": {"type": ["number", "string"], "description": "Longest wait in seconds"},
                 },
                 "required": [],
             },
@@ -609,6 +675,31 @@ async def _dispatch_tool(name: str, arguments: dict) -> list[types.ContentBlock]
         if warnings:
             state["trigger"]["warnings"] = warnings
         return [types.TextContent(type="text", text=json.dumps(state["trigger"], indent=2))]
+
+    if name == "set_trigger_options":
+        holdoff = arguments.get("holdoff_s")
+        result = await _call(
+            set_trigger_options,
+            sweep=arguments.get("sweep"),
+            holdoff_s=float(holdoff) if holdoff is not None else None,
+            coupling=arguments.get("coupling"),
+        )
+        return [types.TextContent(type="text", text=json.dumps(result, indent=2))]
+
+    if name == "set_acquisition":
+        averages = arguments.get("averages")
+        result = await _call(
+            set_acquisition,
+            acquisition_type=arguments.get("acquisition_type"),
+            averages=int(averages) if averages is not None else None,
+            memory_depth=arguments.get("memory_depth"),
+        )
+        return [types.TextContent(type="text", text=json.dumps(result, indent=2))]
+
+    if name == "wait_for_trigger":
+        timeout = arguments.get("timeout_s")
+        result = await _call(wait_for_trigger, timeout_s=float(timeout) if timeout is not None else 5.0)
+        return [types.TextContent(type="text", text=json.dumps(result, indent=2))]
 
     if name == "measure":
         value = await _call(measure, arguments["channel"], arguments["item"])

@@ -235,8 +235,15 @@ through a reverse proxy.
 | `single` | Arm for one trigger event, then stop |
 | `autoscale` | Auto-configure timebase, vertical scale, and trigger |
 
+| `wait_for_trigger` | Wait until the running scope reports a trigger, up to a timeout (DHO) |
+
 `run` and `stop` confirm the requested state. `single` arms acquisition without waiting
 for a trigger; use `get_acquisition_info` to check for `STOP` before reading a completed capture.
+
+`wait_for_trigger` polls the trigger status for `TD`. No trigger within the timeout is a
+result (`"triggered": false`, status `WAIT` in normal sweep or `AUTO` in auto sweep), not an
+error; a stopped scope is reported at once. The status follows a settings change after
+about 0.3 s, so the first reading is taken after a short pause.
 
 ### Configuration
 
@@ -245,6 +252,16 @@ for a trigger; use `get_acquisition_info` to check for `STOP` before reading a c
 | `set_channel` | Set scale (V/div), offset, coupling (AC/DC/GND), probe ratio, on/off |
 | `set_timebase` | Set time/div and trigger offset |
 | `set_trigger` | Configure edge trigger: source, slope (POS/NEG/RFAL), level |
+| `set_trigger_options` | Sweep (AUTO/NORM), holdoff and trigger coupling (AC/DC/LFR/HFR) (DHO) |
+| `set_acquisition` | Acquisition type (NORM/PEAK/AVER), average count and memory depth (DHO) |
+
+`set_trigger_options` and `set_acquisition` change only the settings given, check every
+argument before the first write, and read each setting back. The readback is the
+confirmation: a DHO804 ignores a memory depth it cannot give and limits an out-of-range
+holdoff without an entry in its error queue. A value the scope did not take is returned as
+an error that names what the scope kept. Memory depth is `AUTO`, a number of points, or a
+value such as `10k` or `1M`; which depths exist depends on the model, the channels in use
+and the timebase. The average count is a power of two from 2 to 65536.
 
 ### Measurement
 
