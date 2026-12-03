@@ -70,7 +70,8 @@ def get_acquisition_info(scope) -> dict:
     return result
 
 
-def _preamble(scope, driver) -> dict:
+def _record_preamble(scope, driver, channel: str, *, select_record: bool = True) -> dict:
+    record_points = driver.prepare_memory(scope, channel) if select_record else None
     raw = scope.query(":WAV:PRE?").strip()
     fields = raw.split(",")
     if len(fields) != 10:
@@ -84,6 +85,9 @@ def _preamble(scope, driver) -> dict:
             or pre["xincrement"] <= 0 or pre["yincrement"] <= 0):
         raise ValueError(f"Invalid RAW {driver.memory_format} preamble: {raw!r}")
     pre["points"] = int(pre["points"])
+    if record_points is not None and pre["points"] != record_points:
+        raise RuntimeError(f"{channel} reported {record_points:,} waveform points (:WAV:POIN?) "
+                           f"and {pre['points']:,} preamble points (:WAV:PRE?). Export stopped.")
     pre["raw"] = raw
     return pre
 
@@ -160,10 +164,7 @@ def _export_acquisition(scope, channels=None, output_dir=None) -> dict:
     try:
         # Read every preamble before transferring any samples.
         for ch in channels:
-            record_points = driver.prepare_memory(scope, ch)
-            pre = _preamble(scope, driver)
-            if record_points is not None and pre["points"] != record_points:
-                raise RuntimeError(f"{ch}: preamble does not describe the complete record")
+            pre = _record_preamble(scope, driver, ch)
             cfg = dict(info["settings"]["channels"][ch])
             cfg["units"] = scope.query(f":{ch}:UNIT?").strip()
             manifest["channels"][ch] = {
@@ -183,8 +184,7 @@ def _export_acquisition(scope, channels=None, output_dir=None) -> dict:
             manifest["warnings"].append("Channels have different time axes; use each channel's preamble")
         save()
         for ch, meta in manifest["channels"].items():
-            driver.prepare_memory(scope, ch)
-            if _preamble(scope, driver) != meta["preamble"]:
+            if _record_preamble(scope, driver, ch) != meta["preamble"]:
                 raise RuntimeError(f"{ch}: preamble changed before transfer")
             with (folder / meta["file"]).open("wb") as output:
                 for start in range(1, meta["expected_points"] + 1, driver.memory_chunk_points):
@@ -200,9 +200,8 @@ def _export_acquisition(scope, channels=None, output_dir=None) -> dict:
                     save()
             if (folder / meta["file"]).stat().st_size != meta["points"] * driver.memory_sample_bytes:
                 raise RuntimeError(f"{ch}: file sample count mismatch")
-            if driver.preamble_tracks_selected_range:
-                driver.prepare_memory(scope, ch)  # reselect the whole record after the last chunk
-            if _preamble(scope, driver) != meta["preamble"]:
+            pre = _record_preamble(scope, driver, ch, select_record=driver.preamble_tracks_selected_range)
+            if pre != meta["preamble"]:
                 raise RuntimeError(f"{ch}: preamble changed during transfer")
             meta["complete"] = True
         _require_stopped(scope)

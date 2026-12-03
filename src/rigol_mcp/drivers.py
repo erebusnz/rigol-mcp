@@ -15,7 +15,7 @@ Drivers are stateless singletons: every method receives the live pyvisa ``scope`
 than holding a reference, so one instance per family is shared across all connections.
 """
 
-import math
+from decimal import Decimal, InvalidOperation
 
 import pyvisa
 
@@ -102,8 +102,8 @@ class ScopeDriver:
     def prepare_memory(self, scope, channel: str) -> int | None:
         """Select RAW memory transfer for ``channel``.
 
-        Returns the record length in points when the family must be told it (see
-        ``preamble_tracks_selected_range``), otherwise None: the preamble reports it.
+        Returns the independently queried record length when the preamble describes
+        a selected range. Otherwise the preamble supplies the record length.
         """
         raise NotImplementedError(f"RAW export is unsupported for {self.name}")
 
@@ -197,13 +197,16 @@ class RawMemoryTransfer:
     ``memory_format`` attributes.
     """
 
+    def _configure_raw_transfer(self, scope) -> None:
+        scope.write(":WAV:MODE RAW")
+        scope.write(f":WAV:FORM {self.memory_format}")
+        scope.write(":WAV:STAR 1")
+
     def prepare_memory(self, scope, channel: str) -> int | None:
         from rigol_mcp.scope import check_scpi_error
         fmt = self.memory_format
         scope.write(f":WAV:SOUR {channel}")
-        scope.write(":WAV:MODE RAW")
-        scope.write(f":WAV:FORM {fmt}")
-        scope.write(":WAV:STAR 1")
+        self._configure_raw_transfer(scope)
         if err := check_scpi_error(scope):
             raise RuntimeError(f"Cannot select RAW/{fmt} acquisition memory: {err}")
         if (scope.query(":WAV:MODE?").strip() != "RAW"
@@ -348,24 +351,52 @@ class DHODriver(RawMemoryTransfer, ModernRigolDriver):
     memory_dtype = "<u2"
     preamble_tracks_selected_range = True
 
+    def _configure_raw_transfer(self, scope) -> None:
+        # Entering RAW from NORM resets the read window, even after a shorter capture.
+        scope.write(":WAV:MODE NORM")
+        mode = scope.query(":WAV:MODE?").strip()
+        if mode != "NORM":
+            raise RuntimeError(f"Cannot reset the DHO read window: requested NORM, scope reported {mode!r}")
+        scope.write(":WAV:MODE RAW")
+        scope.write(f":WAV:FORM {self.memory_format}")
+
+    @staticmethod
+    def _record_points(scope, channel: str) -> int:
+        raw_points = scope.query(":WAV:POIN?").strip()
+        raw_depth = scope.query(":ACQ:MDEP?").strip()
+        try:
+            points = int(raw_points)
+            depth = Decimal(raw_depth)
+            if points < 1 or not depth.is_finite() or depth < 1 or depth != depth.to_integral_value():
+                raise ValueError
+        except (ValueError, InvalidOperation):
+            raise RuntimeError(f"{channel}: invalid waveform point count or memory depth "
+                               f"(:WAV:POIN? {raw_points!r}, :ACQ:MDEP? {raw_depth!r})") from None
+
+        # MDEP may round up into a new power of ten. The rounding allowance is
+        # half the last reported digit at the smaller magnitude.
+        exact = Decimal(points)
+        magnitude = min(exact.adjusted(), depth.adjusted())
+        digits = len(depth.as_tuple().digits)
+        half_unit = Decimal("0.5").scaleb(magnitude - digits + 1)
+        if not exact - half_unit <= depth <= exact + half_unit:
+            raise RuntimeError(f"{channel} reported {points:,} waveform points (:WAV:POIN?) and "
+                               f"a memory depth of {raw_depth} (:ACQ:MDEP?). The counts "
+                               "disagree beyond the reported precision.")
+        return points
+
     def prepare_memory(self, scope, channel: str) -> int:
         from rigol_mcp.scope import check_scpi_error
         super().prepare_memory(scope, channel)
-        # The DHO preamble describes the selected STARt/STOP range, not the record.
-        # Select the stopped acquisition's whole depth before the preamble is read.
-        raw_depth = scope.query(":ACQ:MDEP?").strip()
-        try:
-            depth = float(raw_depth)
-        except ValueError:
-            raise RuntimeError(f"Cannot determine stopped DHO memory depth: {raw_depth!r}") from None
-        if not math.isfinite(depth) or not depth.is_integer() or depth < 1:
-            raise RuntimeError(f"Invalid stopped DHO memory depth: {raw_depth!r}")
-        points = int(depth)
+        points = self._record_points(scope, channel)
         scope.write(f":WAV:STOP {points}")
         if err := check_scpi_error(scope):
-            raise RuntimeError(f"Cannot select the complete DHO memory range: {err}")
-        if int(scope.query(":WAV:STAR?")) != 1 or int(scope.query(":WAV:STOP?")) != points:
-            raise RuntimeError(f"Scope did not select the complete {points}-point DHO record")
+            raise RuntimeError(f"{channel}: cannot select the full DHO range 1..{points:,}: {err}")
+        start = int(scope.query(":WAV:STAR?"))
+        stop = int(scope.query(":WAV:STOP?"))
+        if (start, stop) != (1, points):
+            raise RuntimeError(f"{channel}: requested DHO range 1..{points:,}, "
+                               f"but the scope selected {start:,}..{stop:,}")
         return points
 
 
