@@ -16,6 +16,7 @@ import pyvisa
 from rigol_mcp.drivers import MemoryTransferError
 from rigol_mcp.scope import (
     get_driver, get_scope_state, check_scpi_error, invalidate_scope, validate_analog_channel,
+    confirm_identity,
 )
 from rigol_mcp.models import ANALOG_CHANNELS
 
@@ -53,7 +54,7 @@ def get_acquisition_info(scope) -> dict:
     driver = get_driver(scope)
     state = get_scope_state(scope)
     result = {
-        "instrument": scope.query("*IDN?").strip(), "dialect": driver.name,
+        "instrument": confirm_identity(scope, scope.query("*IDN?")), "dialect": driver.name,
         "status": state["trigger"]["status"],
         "enabled_channels": [ch for ch, cfg in state["channels"].items()
                              if cfg["display"].upper() in ("1", "ON")],

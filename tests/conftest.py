@@ -34,7 +34,8 @@ class FakeScope:
 
     def __init__(self, responses=None, read_buffer: bytes = b"",
                  resource_name: str = "USB0::0xFAKE::INSTR"):
-        self.responses = {"*IDN?": self.DEFAULT_IDN}
+        # A new LAN connection is checked with *IDN? and :TRIGger:STATus? (scope.verify_in_step)
+        self.responses = {"*IDN?": self.DEFAULT_IDN, ":TRIGger:STATus?": "TD"}
         self.responses.update(responses or {})
         self._buf = bytes(read_buffer)
         self._pos = 0

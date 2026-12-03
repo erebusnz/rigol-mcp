@@ -277,7 +277,69 @@ def get_scope() -> pyvisa.resources.Resource:
                 # flush is only a best-effort cleanup.
                 pass
         _scope.write("*CLS")  # clear the SCPI error queue (clear() only flushes I/O buffers)
+        if not usb_in_use():
+            _check_new_connection(_scope)
     return _scope
+
+
+class OutOfStepError(RuntimeError):
+    """The instrument's replies do not belong to the queries that were sent."""
+
+
+_TRIGGER_STATUSES = frozenset({"TD", "WAIT", "RUN", "AUTO", "STOP"})
+_STEP_CHECK_TIMEOUT_MS = 3_000
+_OUT_OF_STEP_HELP = (
+    "The scope answers out of step: a reply belongs to an earlier query, so no value read "
+    "now can be trusted. Reconnecting does not clear this (seen on a DHO804, firmware "
+    "00.01.01, where the next connection inherits the state). Power-cycle the scope."
+)
+
+
+def verify_in_step(scope: pyvisa.resources.Resource) -> str:
+    """Ask two queries whose replies cannot be mistaken for each other; return the identity.
+
+    A raw socket carries no message boundaries, so nothing ties a reply to its query. A
+    DHO804 was seen answering each query with the reply to the previous one, on every new
+    connection until it was power-cycled. In that state the second reply here is the
+    identity, not a trigger status.
+    """
+    identity = scope.query("*IDN?").strip()
+    status = scope.query(":TRIGger:STATus?").strip()
+    if not identity.upper().startswith("RIGOL") or status.upper() not in _TRIGGER_STATUSES:
+        raise OutOfStepError(f"{_OUT_OF_STEP_HELP} (*IDN? returned {identity[:60]!r}, "
+                             f":TRIGger:STATus? returned {status[:60]!r})")
+    return identity
+
+
+def confirm_identity(scope: pyvisa.resources.Resource, identity: str) -> str:
+    """Check an ``*IDN?`` reply read during a tool call against this connection's identity.
+
+    A connection can go out of step while it is open. A different reply means the replies
+    no longer belong to their queries: drop the connection and say so.
+    """
+    identity = identity.strip()
+    if identity != _get_idn(scope):
+        invalidate_scope()
+        raise OutOfStepError(f"{_OUT_OF_STEP_HELP} (*IDN? returned {identity[:60]!r})")
+    return identity
+
+
+def _check_new_connection(scope: pyvisa.resources.Resource) -> None:
+    """Refuse a LAN connection whose replies are out of step; a timeout stays a timeout."""
+    global _scope
+    previous_timeout = scope.timeout
+    scope.timeout = _STEP_CHECK_TIMEOUT_MS
+    try:
+        verify_in_step(scope)
+    except OutOfStepError:
+        try:
+            scope.close()
+        except Exception:
+            pass
+        _scope = None
+        raise
+    finally:
+        scope.timeout = previous_timeout
 
 
 def invalidate_scope() -> None:
