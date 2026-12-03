@@ -89,7 +89,8 @@ def test_info_tool_notices_a_connection_that_went_out_of_step(monkeypatch):
 
 
 def test_info_tool_is_unchanged_while_in_step(monkeypatch):
-    scope = FakeScope(responses={"*IDN?": DHO})
+    scope = FakeScope(responses={"*IDN?": DHO, ":ACQ:SRAT?": "1.25E+6", ":ACQ:MDEP?": "1.0000E+04",
+                                 ":ACQ:TYPE?": "NORM", ":ACQ:AVER?": "2"})
     monkeypatch.setattr(memory_export, "get_scope_state",
                         lambda _: {"trigger": {"status": "TD"}, "channels": {"CHAN1": {"display": "1"}}})
     info = memory_export.get_acquisition_info(scope)
