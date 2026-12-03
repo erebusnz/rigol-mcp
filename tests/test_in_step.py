@@ -47,6 +47,18 @@ def test_a_connection_one_reply_late_is_refused(monkeypatch, leftover):
     assert scope.closed and sc._scope is None
 
 
+def test_a_closed_session_that_rejects_attribute_writes_does_not_hide_the_error(monkeypatch):
+    class Strict(LateScope):                      # as a real pyvisa resource behaves
+        def __setattr__(self, name, value):
+            if name == "timeout" and getattr(self, "closed", False):
+                raise pyvisa.errors.InvalidSession()
+            super().__setattr__(name, value)
+
+    lan(monkeypatch, Strict("1", responses={"*IDN?": DHO}))
+    with pytest.raises(sc.OutOfStepError):
+        sc.get_scope()
+
+
 def test_the_error_names_what_came_back(monkeypatch):
     lan(monkeypatch, LateScope("1.250000E+6", responses={"*IDN?": DHO}))
     with pytest.raises(sc.OutOfStepError, match=r"\*IDN\? returned '1.250000E\+6', :TRIGger:STATus\? returned 'RIGOL"):

@@ -332,14 +332,18 @@ def _check_new_connection(scope: pyvisa.resources.Resource) -> None:
     try:
         verify_in_step(scope)
     except OutOfStepError:
+        # Close without touching the session again: a closed pyvisa resource rejects
+        # attribute writes, which would replace this error with "Invalid session handle".
+        _scope = None
         try:
             scope.close()
         except Exception:
             pass
-        _scope = None
         raise
-    finally:
+    except BaseException:
         scope.timeout = previous_timeout
+        raise
+    scope.timeout = previous_timeout
 
 
 def invalidate_scope() -> None:
