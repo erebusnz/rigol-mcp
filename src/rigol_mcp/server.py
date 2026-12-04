@@ -496,9 +496,9 @@ async def list_tools() -> list[types.Tool]:
         types.Tool(
             name="send_raw",
             description=(
-                "Send an arbitrary SCPI command. "
-                "Queries (ending with '?') return the response string; "
-                "writes return empty string and auto-check the error queue. "
+                "Send one SCPI text program message. A message containing a query returns "
+                "its response (for example, :MEASure:ITEM? VPP,CHAN1). A write-only message "
+                "checks the error queue and returns an empty string. "
                 "Use as an escape hatch when no dedicated tool covers the operation. "
                 "Do not call concurrently with any other rigol tool."
             ),

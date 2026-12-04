@@ -13,6 +13,7 @@ import time
 import pyvisa
 
 from rigol_mcp.models import ModelCapabilities, capabilities_for
+from rigol_mcp.scpi import program_headers
 
 from rigol_mcp.drivers import (
     ScopeDriver,
@@ -608,7 +609,8 @@ def get_cursor_values(scope: pyvisa.resources.Resource) -> dict:
 def send_raw(scope: pyvisa.resources.Resource, command: str) -> str:
     """Send an arbitrary SCPI command; returns response for queries, empty string otherwise.
     Automatically checks the error queue after writes and raises on SCPI errors."""
-    if command.strip().endswith("?"):
+    command = command.strip("\r\n")
+    if any(header.endswith("?") for header in program_headers(command)):
         return scope.query(command).strip()
     scope.write(command)
     if err := check_scpi_error(scope):
