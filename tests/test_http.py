@@ -322,13 +322,13 @@ async def test_cancelled_http_screenshot_finishes_recovery_before_next_tool(
     events = []
 
     def capture(scope):
-        events.append(("capture", time.monotonic(), threading.get_ident()))
+        events.append(("capture", time.perf_counter(), threading.get_ident()))
         entered.set()
         assert release.wait(5)
         return b"fake png"
 
     def record(name):
-        events.append((name, time.monotonic(), threading.get_ident()))
+        events.append((name, time.perf_counter(), threading.get_ident()))
         return {}
 
     monkeypatch.setenv("RIGOL_SCREENSHOT_DIR", str(tmp_path))

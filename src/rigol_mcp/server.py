@@ -11,10 +11,10 @@ from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
 from threading import Event
+from time import perf_counter
 
 
 import asyncio
-import time
 
 from dotenv import load_dotenv
 
@@ -123,9 +123,10 @@ async def _call(fn, *args, _retry=True, **kwargs):
     """
     global _last_call_time
     async with _scope_lock:
-        elapsed = time.monotonic() - _last_call_time
-        if elapsed < _MIN_INTERVAL:
-            await asyncio.sleep(_MIN_INTERVAL - elapsed)
+        deadline = _last_call_time + _MIN_INTERVAL
+        # Use a high-resolution clock and recheck after sleeps, which can wake early.
+        while (remaining := deadline - perf_counter()) > 0:
+            await asyncio.sleep(remaining)
         try:
             for attempt in range(1, _MAX_ATTEMPTS + 1):
                 try:
@@ -136,7 +137,7 @@ async def _call(fn, *args, _retry=True, **kwargs):
                         raise
                     await asyncio.sleep(_RETRY_BACKOFF)
         finally:
-            _last_call_time = time.monotonic()
+            _last_call_time = perf_counter()
 
 
 @server.list_tools()
@@ -584,7 +585,7 @@ async def _dispatch_tool(name: str, arguments: dict, *, cancel_event=None) -> li
         async with _scope_lock:
             result = disconnect_scope()
             # Disconnect must not erase a preceding screenshot's recovery deadline.
-            _last_call_time = max(_last_call_time, time.monotonic())
+            _last_call_time = max(_last_call_time, perf_counter())
         return [types.TextContent(type="text", text=json.dumps(result, indent=2))]
     if name == "get_acquisition_info":
         result = await _call(get_acquisition_info)
@@ -609,7 +610,7 @@ async def _dispatch_tool(name: str, arguments: dict, *, cancel_event=None) -> li
                 invalidate_scope()
         # Advance the cooldown timestamp so the next _call waits for the scope to recover
         # after the large display transfer before sending further SCPI commands.
-        _last_call_time = time.monotonic() + _POST_SCREENSHOT_DELAY
+        _last_call_time = perf_counter() + _POST_SCREENSHOT_DELAY
 
         save_dir = Path(os.environ.get("RIGOL_SCREENSHOT_DIR", "screenshots")).resolve()
         save_dir.mkdir(parents=True, exist_ok=True)
