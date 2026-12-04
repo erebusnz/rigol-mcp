@@ -443,12 +443,12 @@ def test_set_driver_from_idn_returns_none_for_unknown():
 
 
 def test_connection_info_shows_driver_when_session_open(monkeypatch):
-    """After set_driver_from_idn, connection_info exposes the driver name to the user."""
+    """After idn, connection_info exposes the driver name to the user."""
     monkeypatch.setenv("RIGOL_IP", "10.0.0.9")
     fake = FakeScope(resource_name="TCPIP0::10.0.0.9::5555::SOCKET")
     _patch_rms(monkeypatch, {"@py": FakeResourceManager(scope=fake)})
     sc.get_scope()
-    sc.set_driver_from_idn("RIGOL TECHNOLOGIES,DS1054Z,SN,1.0")
+    sc.idn(fake)
     info = sc.connection_info()
     assert info["driver"] == "DS1000Z"
 

@@ -39,7 +39,7 @@ from rigol_mcp.scope import (
     get_cursor_mode, set_cursor_mode, set_cursor_positions, get_cursor_values,
     send_raw, check_scpi_error,
     run, stop, single, autoscale,
-    idn, connection_info, set_driver_from_idn,
+    idn, connection_info,
     measure, measure_between, MEASURE_ITEMS, MEASURE_ITEMS_TWO_SOURCE,
     get_scope_state, set_channel, set_timebase, set_trigger, get_waveform,
 )
@@ -496,9 +496,9 @@ async def list_tools() -> list[types.Tool]:
         types.Tool(
             name="send_raw",
             description=(
-                "Send an arbitrary SCPI command. "
-                "Queries (ending with '?') return the response string; "
-                "writes return empty string and auto-check the error queue. "
+                "Send one SCPI text program message. A message containing a query returns "
+                "its response (for example, :MEASure:ITEM? VPP,CHAN1). A write-only message "
+                "checks the error queue and returns an empty string. "
                 "Use as an escape hatch when no dedicated tool covers the operation. "
                 "Do not call concurrently with any other rigol tool."
             ),
@@ -631,10 +631,6 @@ async def _dispatch_tool(name: str, arguments: dict, *, cancel_event=None) -> li
         # would otherwise be hidden behind an opaque VI_ERROR_TMO timeout.
         try:
             idn_str = await _call(idn)
-            # Populate the driver cache from the IDN we already have, so the diagnostic
-            # below shows which dialect was selected. Avoids a second *IDN? round-trip
-            # that get_driver(scope) would otherwise do on first dialect use.
-            set_driver_from_idn(idn_str)
             info = connection_info()
             diag = "\n".join(f"  {k:18s}: {v}" for k, v in info.items())
             return [types.TextContent(type="text",

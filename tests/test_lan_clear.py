@@ -145,13 +145,19 @@ async def test_call_reconnects_before_writing_to_a_closed_peer(monkeypatch):
             second, _ = listener.accept()
             with second:
                 second.settimeout(3)
-                data = bytearray()
-                while b"*IDN?\n" not in data:
-                    chunk = second.recv(4096)
-                    if not chunk:
-                        raise ConnectionError("Second connection closed before the query")
-                    data.extend(chunk)
-                second.sendall(b"RIGOL,TEST,SERIAL,1.0\n")
+                with second.makefile("rb") as commands:
+                    for expected, reply in (
+                        (b"*CLS\n", None),
+                        (b"*IDN?\n", b"RIGOL,TEST,SERIAL,1.0\n"),
+                        (b":TRIGger:STATus?\n", b"TD\n"),
+                        (b"*IDN?\n", b"RIGOL,TEST,SERIAL,1.0\n"),
+                        (b":TRIGger:STATus?\n", b"TD\n"),
+                    ):
+                        command = commands.readline()
+                        if command != expected:
+                            raise AssertionError(f"Expected {expected!r}, got {command!r}")
+                        if reply is not None:
+                            second.sendall(reply)
         except Exception as exc:
             peer_errors.append(exc)
 
