@@ -7,6 +7,7 @@ the active :class:`~rigol_mcp.drivers.ScopeDriver`, selected once per connection
 
 import math
 import os
+import select
 import time
 
 import pyvisa
@@ -252,6 +253,41 @@ def _open_usb_scope() -> tuple[pyvisa.ResourceManager, pyvisa.resources.Resource
     raise RuntimeError(message)
 
 
+_LAN_DRAIN_LIMIT_S = 1.0
+
+
+def _raw_socket(scope):
+    """The socket behind a pyvisa-py raw-socket (``::SOCKET``) session, else None."""
+    try:
+        interface = scope.visalib.sessions[scope.session].interface
+    except Exception:
+        return None
+    return interface if hasattr(interface, "recv") and hasattr(interface, "fileno") else None
+
+
+def _device_clear(scope) -> None:
+    """Clear a VISA resource, bounding raw socket drains.
+
+    A closed socket stays readable, so pyvisa-py's clear can spin indefinitely.
+    An incomplete drain must fail so later commands cannot consume stale replies.
+    """
+    sock = _raw_socket(scope)
+    if sock is None:
+        scope.clear()
+        return
+    pending = getattr(scope.visalib.sessions[scope.session], "_pending_buffer", None)
+    if pending is not None:
+        pending.clear()
+    deadline = time.monotonic() + _LAN_DRAIN_LIMIT_S
+    while (remaining := deadline - time.monotonic()) > 0:
+        readable, _, _ = select.select([sock], [], [], min(0.1, remaining))
+        if not readable and time.monotonic() < deadline:
+            return
+        if readable and not sock.recv(4096):
+            raise ConnectionError("Scope closed the LAN connection")
+    raise TimeoutError("Scope LAN receive buffer did not drain")
+
+
 def get_scope() -> pyvisa.resources.Resource:
     """Return cached VISA connection, opening it if needed."""
     global _rm, _scope
@@ -271,7 +307,7 @@ def get_scope() -> pyvisa.resources.Resource:
         _scope.read_termination = "\n"
         if not _skip_usb_clear():
             try:
-                _scope.clear()  # flush any stale data left in the receive buffer
+                _device_clear(_scope)  # flush any stale data left in the receive buffer
             except pyvisa.errors.VisaIOError:
                 # Some backends do not support VISA device clear; this initial
                 # flush is only a best-effort cleanup.
@@ -286,7 +322,7 @@ def invalidate_scope() -> None:
     if _scope is not None:
         if not _skip_usb_clear():
             try:
-                _scope.clear()
+                _device_clear(_scope)
             except Exception:
                 pass
         try:
