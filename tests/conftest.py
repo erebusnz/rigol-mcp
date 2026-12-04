@@ -107,6 +107,13 @@ class FakeResourceManager:
         self.closed = True
 
 
+def configure_lan(monkeypatch, scope):
+    monkeypatch.setenv("RIGOL_IP", "192.0.2.1")
+    rm = FakeResourceManager(scope=scope)
+    monkeypatch.setattr(scope_mod.pyvisa, "ResourceManager", lambda *_: rm)
+    return rm
+
+
 @pytest.fixture(autouse=True)
 def clean_env_and_cache(monkeypatch):
     """Isolate every test: clear RIGOL_* env (incl. anything loaded from .env) and reset
@@ -119,12 +126,14 @@ def clean_env_and_cache(monkeypatch):
         monkeypatch.delenv(var, raising=False)
     scope_mod._rm = None
     scope_mod._scope = None
+    scope_mod._verified_lan_scope = None
     scope_mod._usb_backend_hint = None
     scope_mod._driver = None
     scope_mod._idn = None
     yield
     scope_mod._rm = None
     scope_mod._scope = None
+    scope_mod._verified_lan_scope = None
     scope_mod._usb_backend_hint = None
     scope_mod._driver = None
     scope_mod._idn = None

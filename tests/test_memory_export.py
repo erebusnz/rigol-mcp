@@ -1,12 +1,13 @@
 """Offline RAW transfer tests with a stateful scope and real binary block readers."""
 
 import json
+from collections import deque
 from pathlib import Path
 
 import pytest
 import pyvisa
 
-from conftest import FakeScope, make_block
+from conftest import FakeScope, configure_lan, make_block
 from rigol_mcp import memory_export as mem
 from rigol_mcp import scope as sc
 
@@ -69,6 +70,63 @@ class MemoryScope(FakeScope):
 
 def manifest(result):
     return json.loads(Path(result["manifest_path"]).read_text())
+
+
+@pytest.mark.parametrize("read, inject_at", [
+    (sc.get_scope_state, ":CHAN3:SCAL?"),
+    (mem.get_acquisition_info, ":ACQ:AVER?"),
+])
+def test_lan_snapshot_checks_all_fields_with_one_identity(monkeypatch, read, inject_at):
+    scope = MemoryScope()
+    configure_lan(monkeypatch, scope)
+    sc.get_scope()
+    query = scope.query
+    commands = []
+    replies = deque()
+    inject = False
+
+    def queued(command):
+        commands.append(command)
+        if inject and command == inject_at:
+            replies.append("1")
+        replies.append(query(command))
+        return replies.popleft()
+
+    monkeypatch.setattr(scope, "query", queued)
+    assert read(scope)
+    assert commands.count("*IDN?") == 1 and commands[-1] == "*IDN?"
+    inject = True
+    with pytest.raises(sc.OutOfStepError):
+        read(scope)
+    assert scope.closed
+
+
+@pytest.mark.parametrize("shifted", [False, True])
+def test_lan_export_verifies_whole_blocks_before_committing_samples(monkeypatch, tmp_path, shifted):
+    scope = MemoryScope(points=10)
+    configure_lan(monkeypatch, scope)
+    sc.get_scope()
+    query = scope.query
+    checked = []
+
+    def after_block(command):
+        if command == "*IDN?" and scope.written[-1] == ":WAV:DATA?":
+            assert scope._pos == len(scope._buf)
+            checked.append(command)
+            if shifted:
+                return "1"
+        return query(command)
+
+    monkeypatch.setattr(scope, "query", after_block)
+    result = mem.export_acquisition(scope, ["CHAN1"], tmp_path)
+    assert checked and result["complete"] == (not shifted)
+    assert result["transfer_settings_restored"] == (not shifted)
+    saved = manifest(result)
+    size = 0 if shifted else 10
+    assert saved["channels"]["CHAN1"]["points"] == size
+    assert (Path(result["manifest_path"]).parent / "CHAN1.bin").stat().st_size == size
+    if shifted:
+        assert scope.closed and scope.written[-1] == ":WAV:DATA?"
 
 
 @pytest.mark.parametrize("backend", ["@py", "@ivi"])

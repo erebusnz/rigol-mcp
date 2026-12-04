@@ -4,7 +4,7 @@ import math
 import re
 import time
 
-from rigol_mcp.scope import check_scpi_error, get_driver
+from rigol_mcp.scope import check_scpi_error, checked_lan_operation, get_driver
 
 _SWEEP = {"AUTO": "AUTO", "NORM": "NORM", "NORMAL": "NORM"}
 _COUPLING = {"AC": "AC", "DC": "DC", "LFR": "LFR", "LFREJECT": "LFR", "HFR": "HFR", "HFREJECT": "HFR"}
@@ -102,6 +102,7 @@ def _trigger_availability(scope, driver) -> tuple[bool, bool]:
     return holdoff_available, coupling_available
 
 
+@checked_lan_operation
 def get_trigger_options(scope, availability: tuple[bool, bool]) -> dict:
     holdoff_available, coupling_available = availability
     return {
@@ -112,6 +113,7 @@ def get_trigger_options(scope, availability: tuple[bool, bool]) -> dict:
     }
 
 
+@checked_lan_operation
 def set_trigger_options(scope, sweep: str | None = None, holdoff_s: float | None = None,
                         coupling: str | None = None) -> dict:
     """Set the trigger sweep (AUTO or NORM), holdoff and coupling; return what the scope reads back.
@@ -162,6 +164,7 @@ def set_trigger_options(scope, sweep: str | None = None, holdoff_s: float | None
     return get_trigger_options(scope, availability)
 
 
+@checked_lan_operation
 def set_acquisition(scope, acquisition_type: str | None = None, averages: int | None = None,
                     memory_depth=None) -> dict:
     """Set the acquisition type, the average count and the memory depth; return the readbacks.
@@ -242,6 +245,7 @@ def _pause(seconds: float, cancel_event) -> bool:
     return False
 
 
+@checked_lan_operation
 def wait_for_trigger(scope, timeout_s: float = 5.0, *, cancel_event=None) -> dict:
     """Poll a running scope's trigger status until TD, STOP, timeout, or cancellation."""
     if isinstance(timeout_s, bool) or not math.isfinite(timeout_s) or not 0 < timeout_s <= _MAX_WAIT_S:

@@ -151,6 +151,7 @@ async def test_call_reconnects_before_writing_to_a_closed_peer(monkeypatch):
                         (b"*IDN?\n", b"RIGOL,TEST,SERIAL,1.0\n"),
                         (b":TRIGger:STATus?\n", b"TD\n"),
                         (b"*IDN?\n", b"RIGOL,TEST,SERIAL,1.0\n"),
+                        (b":TRIGger:STATus?\n", b"TD\n"),
                     ):
                         command = commands.readline()
                         if command != expected:
