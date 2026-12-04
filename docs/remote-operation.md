@@ -207,7 +207,8 @@ reported by `idn` describes that instrument link.
 - Run one server process per scope; multiple MCP clients can share it.
 - Complete tool calls run sequentially. Separate calls in a workflow can
   interleave with another client's calls.
-- Cancellation does not interrupt instrument work already in progress.
+- Cancellation does not interrupt a running tool call, except `wait_for_trigger`,
+  which stops between instrument queries.
 - `disconnect` releases the shared scope connection without stopping the HTTP
   server. A later tool call can reconnect.
 - Screenshots and exports are saved on the server computer. Export paths do not

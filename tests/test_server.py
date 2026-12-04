@@ -7,6 +7,7 @@ the public dispatch queue. VISA access is faked; no hardware involved.
 import time
 import asyncio
 import json
+import threading
 
 import pyvisa
 import pytest
@@ -51,6 +52,53 @@ async def test_disconnect_does_not_open_scope(monkeypatch):
     assert "disconnect" in {t.name for t in await srv.list_tools()}
     result = await srv._dispatch_tool("disconnect", {})
     assert '"connected": false' in result[0].text
+
+
+async def test_cancelling_trigger_wait_releases_instrument_worker(monkeypatch):
+    entered = threading.Event()
+
+    def waiting_status():
+        entered.set()
+        return "WAIT"
+
+    scope = FakeScope(responses={
+        "*IDN?": "RIGOL TECHNOLOGIES,DHO804,DHO8A000000000,00.01.01",
+        ":TRIGger:STATus?": waiting_status,
+    })
+    scope.timeout = 30_000
+    monkeypatch.setattr(srv, "get_scope", lambda: scope)
+    monkeypatch.setattr(srv, "disconnect_scope", lambda: {"connected": False})
+    monkeypatch.setattr(srv, "_MIN_INTERVAL", 0)
+    async with srv._instrument_lifespan(srv.server):
+        waiting = asyncio.create_task(srv.call_tool("wait_for_trigger", {"timeout_s": 5}))
+        assert await asyncio.to_thread(entered.wait, 2)
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+        result = await asyncio.wait_for(srv.call_tool("disconnect", {}), timeout=1)
+        assert '"connected": false' in result[0].text
+        assert scope.timeout == 30_000
+
+
+async def test_trigger_wait_does_not_restart_its_deadline_on_io_error(monkeypatch):
+    attempts = []
+
+    def fail_query():
+        attempts.append(1)
+        raise _tmo()
+
+    scope = FakeScope(responses={
+        "*IDN?": "RIGOL TECHNOLOGIES,DHO804,DHO8A000000000,00.01.01",
+        ":TRIGger:STATus?": fail_query,
+    })
+    scope.timeout = 30_000
+    monkeypatch.setattr(srv, "get_scope", lambda: scope)
+    monkeypatch.setattr(srv, "_scope_lock", asyncio.Lock())
+    monkeypatch.setattr(srv, "_MIN_INTERVAL", 0)
+    with pytest.raises(pyvisa.errors.VisaIOError):
+        await srv._dispatch_tool("wait_for_trigger", {"timeout_s": 1})
+    assert len(attempts) == 1 and invalidated == [1]
+    assert scope.timeout == 30_000
 
 
 async def test_disconnect_waits_until_retries_finish(monkeypatch):

@@ -234,9 +234,15 @@ through a reverse proxy.
 | `stop` | Stop and freeze display |
 | `single` | Arm for one trigger event, then stop |
 | `autoscale` | Auto-configure timebase, vertical scale, and trigger |
+| `wait_for_trigger` | Wait until the running scope reports a trigger, up to a timeout |
 
 `run` and `stop` confirm the requested state. `single` arms acquisition without waiting
 for a trigger; use `get_acquisition_info` to check for `STOP` before reading a completed capture.
+
+`wait_for_trigger` polls a running scope for status `TD` and returns `triggered: false`
+on timeout. Its status is `null` if no reading was made before the timeout. A `STOP`
+status returns `triggered: null` because it does not establish why the scope stopped.
+For a single capture, use `get_acquisition_info` to check for `STOP` after arming.
 
 ### Configuration
 
@@ -245,6 +251,19 @@ for a trigger; use `get_acquisition_info` to check for `STOP` before reading a c
 | `set_channel` | Set scale (V/div), offset, coupling (AC/DC/GND), probe ratio, on/off |
 | `set_timebase` | Set time/div and trigger offset |
 | `set_trigger` | Configure edge trigger: source, slope (POS/NEG/RFAL), level |
+| `set_trigger_options` | Sweep (AUTO/NORM), holdoff and trigger coupling (AC/DC/LFR/HFR) |
+| `set_acquisition` | Acquisition type, average count and memory depth |
+
+These tools support DS1000Z, DHO800/900/1000/1000U/4000, and MHO900/MHO98. Trigger
+coupling requires an analog-channel edge trigger; holdoff is unavailable for some
+trigger types. Unavailable settings are returned as `null`.
+
+Acquisition types include `NORM`, `PEAK`, and `AVER`; DS1000Z and MHO900/MHO98 also
+support `HRES`. The average count is a power of two up to 1,024 on DS1000Z or 65,536 on
+DHO and MHO900/MHO98. Memory depth accepts `AUTO`, a point count, or a value such as
+`10k` or `1M`; available depths depend on the scope and acquisition setup. The result
+reports whether the requested depth was confirmed. Some scopes report a point count
+in `AUTO` mode, so the mode itself cannot be confirmed from that readback.
 
 ### Measurement
 
@@ -253,7 +272,7 @@ for a trigger; use `get_acquisition_info` to check for `STOP` before reading a c
 | `measure` | Query any single-channel measurement: VMAX, VMIN, VPP, VTOP, VBASE, VAMP, VAVG, VRMS, PVRMS, VUPPER, VMID, VLOWER, VARIANCE, FREQUENCY, PERIOD, PWIDTH, NWIDTH, PDUTY, NDUTY, RTIME, FTIME, OVERSHOOT, PRESHOOT, PSLEWRATE, NSLEWRATE, TVMAX, TVMIN, MAREA, MPAREA, PPULSES, NPULSES, PEDGES, NEDGES |
 | `measure_between` | Query delay or phase between two channels. DS1000Z: RDELAY, FDELAY, RPHASE, FPHASE. DHO: RRDELAY/RFDELAY/FRDELAY/FFDELAY, RRPHASE/RFPHASE/FRPHASE/FFPHASE (DS1000Z names auto-map to the homogeneous-edge DHO equivalents) |
 | `get_waveform` | Download and analyse waveform data (NORM screen buffer: up to 1200 pts on DS1000Z, 1000 on DHO); returns text analysis by default, raw time/voltage arrays with `raw_data=true` |
-| `export_acquisition` | Save complete stopped DS1000Z acquisition memory as binary samples and a JSON manifest; returns paths, counts, timing, and integrity warnings |
+| `export_acquisition` | Save complete stopped acquisition memory (DS1000Z, DHO) as binary samples and a JSON manifest; returns paths, counts, timing, and integrity warnings |
 
 ### Full acquisition-memory export
 
@@ -270,8 +289,9 @@ alone cannot prove that a previous trigger completed. Keep the front panel and o
 SCPI clients idle throughout the export. No run, single, autoscale, channel-enable, or
 acquisition-setting writes are issued by the export.
 
-The tool selects RAW/BYTE through the DS1000Z driver, queries each channel's preamble,
-and streams the complete record in chunks of at most 250,000 samples. It checks range
+The tool selects RAW transfer through the family's driver (BYTE on DS1000Z, WORD on the
+12-bit DHO), queries each channel's preamble, and streams the complete record in chunks
+of at most 250,000 samples. It checks range
 readback, binary block lengths, file sizes, stopped status, and metadata consistency.
 Waveform source, mode, format, and range are restored and checked afterward; restoration
 failures appear in the warnings. If any scope I/O fails, including a text query or
@@ -279,12 +299,17 @@ command write, or a binary block has invalid framing, restoration is skipped and
 connection is invalidated: a delayed or partial reply could otherwise be mistaken for
 the next SCPI query's response. Local filesystem failures do not by themselves prevent
 restoration. The tool reports when transfer settings
-were not restored; it does not reconnect or retry that export. DHO memory export is currently unsupported and never
-falls back to the screen buffer. `AUTO` memory depth is reported as a setting; actual
-record lengths come from RAW preambles rather than a presumed installed memory option.
+were not restored; it does not reconnect or retry that export. MHO900 memory export is
+currently unsupported and never falls back to the screen buffer. On DS1000Z, `AUTO`
+memory depth is reported as a setting; actual record lengths come from RAW preambles
+rather than a presumed installed memory option. A DHO preamble describes the selected
+sample range instead of the record, so the DHO driver selects the stopped record's whole
+depth first and requires the scope to report that depth as a number (a DHO804 does, also
+with the depth set to automatic).
 
 The returned `manifest_path` identifies a JSON file beside `CHAN1.bin`, etc. Samples
-are unsigned 8-bit codes, without a SCPI header. The manifest contains instrument and
+are raw ADC codes without a SCPI header: unsigned 8-bit on DS1000Z, unsigned 16-bit
+little-endian on DHO. The manifest's `dtype` and `value_formula` state which. The manifest contains instrument and
 acquisition settings, UTC export timestamps, preambles, channel units and probe factors,
 requested/exported ranges (one-based, inclusive), chunk/sample counts, and completeness.
 Duration is the time between first and last saved sample: `(points - 1) * interval`.
@@ -303,7 +328,7 @@ path = Path("waveforms/acquisition-EXAMPLE/manifest.json")  # use returned manif
 manifest = json.loads(path.read_text(encoding="utf-8"))
 assert manifest["complete"], manifest.get("error")
 channel = manifest["channels"]["CHAN1"]
-codes = np.fromfile(path.parent / channel["file"], dtype=np.uint8)
+codes = np.fromfile(path.parent / channel["file"], dtype=manifest["dtype"])
 assert codes.size == channel["points"]
 p = channel["preamble"]
 times_s = p["xorigin"] + (np.arange(codes.size) - p["xreference"]) * p["xincrement"]
@@ -407,7 +432,7 @@ uv run --extra test pytest      # or: uv sync --extra test && uv run pytest
 
 - USB driver setup is platform-specific: **Windows** needs WinUSB (via Zadig) or NI-VISA/UltraSigma; **Linux** needs `libusb` access (a udev rule) or NI-VISA; **macOS** typically works through `libusb` with no setup. The server auto-detects the backend — see [USB connection](#usb-connection). LAN needs no driver setup on any platform.
 - No support for math channels, digital channels (MSO), or protocol decode in the current tools yet — use `send_raw` for those
-- `get_waveform` uses the NORMAL screen buffer; `export_acquisition` supports full RAW memory on DS1000Z only. Hardware validation against a calibrated signal remains necessary for absolute time/voltage accuracy.
+- `get_waveform` uses the NORMAL screen buffer. `export_acquisition` reads RAW acquisition memory on DS1000Z and supported DHO models. Hardware validation against a calibrated signal remains necessary for absolute time/voltage accuracy.
 
 ## License
 
