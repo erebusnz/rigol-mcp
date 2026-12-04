@@ -234,9 +234,15 @@ through a reverse proxy.
 | `stop` | Stop and freeze display |
 | `single` | Arm for one trigger event, then stop |
 | `autoscale` | Auto-configure timebase, vertical scale, and trigger |
+| `wait_for_trigger` | Wait until the running scope reports a trigger, up to a timeout |
 
 `run` and `stop` confirm the requested state. `single` arms acquisition without waiting
 for a trigger; use `get_acquisition_info` to check for `STOP` before reading a completed capture.
+
+`wait_for_trigger` polls a running scope for status `TD` and returns `triggered: false`
+on timeout. Its status is `null` if no reading was made before the timeout. A `STOP`
+status returns `triggered: null` because it does not establish why the scope stopped.
+For a single capture, use `get_acquisition_info` to check for `STOP` after arming.
 
 ### Configuration
 
@@ -245,6 +251,19 @@ for a trigger; use `get_acquisition_info` to check for `STOP` before reading a c
 | `set_channel` | Set scale (V/div), offset, coupling (AC/DC/GND), probe ratio, on/off |
 | `set_timebase` | Set time/div and trigger offset |
 | `set_trigger` | Configure edge trigger: source, slope (POS/NEG/RFAL), level |
+| `set_trigger_options` | Sweep (AUTO/NORM), holdoff and trigger coupling (AC/DC/LFR/HFR) |
+| `set_acquisition` | Acquisition type, average count and memory depth |
+
+These tools support DS1000Z, DHO800/900/1000/1000U/4000, and MHO900/MHO98. Trigger
+coupling requires an analog-channel edge trigger; holdoff is unavailable for some
+trigger types. Unavailable settings are returned as `null`.
+
+Acquisition types include `NORM`, `PEAK`, and `AVER`; DS1000Z and MHO900/MHO98 also
+support `HRES`. The average count is a power of two up to 1,024 on DS1000Z or 65,536 on
+DHO and MHO900/MHO98. Memory depth accepts `AUTO`, a point count, or a value such as
+`10k` or `1M`; available depths depend on the scope and acquisition setup. The result
+reports whether the requested depth was confirmed. Some scopes report a point count
+in `AUTO` mode, so the mode itself cannot be confirmed from that readback.
 
 ### Measurement
 
