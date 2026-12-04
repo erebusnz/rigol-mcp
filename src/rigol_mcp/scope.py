@@ -266,13 +266,10 @@ def _raw_socket(scope):
 
 
 def _device_clear(scope) -> None:
-    """VISA device clear, bounded for a raw LAN socket.
+    """Clear a VISA resource, bounding raw socket drains.
 
-    pyvisa-py (0.8.1) clears a raw socket by reading until nothing is readable. A socket
-    the peer has closed stays readable and returns no data, so that loop never ends and
-    holds the instrument thread at full CPU. A DHO804 closes new connections while it
-    boots. Here the drain stops when the peer has closed or after a time limit; the
-    next write or query then reports the dead connection in the usual way.
+    A closed socket stays readable, so pyvisa-py's clear can spin indefinitely.
+    An incomplete drain must fail so later commands cannot consume stale replies.
     """
     sock = _raw_socket(scope)
     if sock is None:
@@ -282,10 +279,13 @@ def _device_clear(scope) -> None:
     if pending is not None:
         pending.clear()
     deadline = time.monotonic() + _LAN_DRAIN_LIMIT_S
-    while time.monotonic() < deadline:
-        readable, _, _ = select.select([sock], [], [], 0.1)
-        if not readable or not sock.recv(4096):
+    while (remaining := deadline - time.monotonic()) > 0:
+        readable, _, _ = select.select([sock], [], [], min(0.1, remaining))
+        if not readable and time.monotonic() < deadline:
             return
+        if readable and not sock.recv(4096):
+            raise ConnectionError("Scope closed the LAN connection")
+    raise TimeoutError("Scope LAN receive buffer did not drain")
 
 
 def get_scope() -> pyvisa.resources.Resource:
