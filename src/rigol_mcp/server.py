@@ -10,6 +10,7 @@ import ssl
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
+from threading import Event
 
 
 import asyncio
@@ -29,6 +30,7 @@ from mcp.server.stdio import stdio_server
 
 from rigol_mcp.waveform_analysis import describe_waveform as _describe_waveform
 from rigol_mcp.memory_export import get_acquisition_info, export_acquisition
+from rigol_mcp.acquisition_settings import set_acquisition, set_trigger_options, wait_for_trigger
 from rigol_mcp.models import ANALOG_CHANNELS
 from rigol_mcp.worker import InstrumentWorker
 from rigol_mcp.scope import (
@@ -156,8 +158,8 @@ async def list_tools() -> list[types.Tool]:
         ),
         types.Tool(
             name="export_acquisition",
-            description="Export the complete stopped acquisition memory to uint8 binary files and a "
-                        "JSON manifest (DS1000Z). Returns paths and compact integrity/timing summaries. "
+            description="Export the complete stopped acquisition memory to binary sample files and a "
+                        "JSON manifest (DS1000Z: uint8; DHO: little-endian uint16). Returns paths and compact integrity/timing summaries. "
                         "Defaults to all enabled analog channels. Requires STOP; never stops, rearms, "
                         "enables channels, or falls back to screen data. Keep scope controls untouched "
                         "during export. Partial transfers are saved and explicitly marked incomplete.",
@@ -279,6 +281,77 @@ async def list_tools() -> list[types.Tool]:
                     "source": {"type": "string", "description": "Trigger source, e.g. CHAN1"},
                     "slope":  {"type": "string", "enum": ["POS", "NEG", "RFAL"]},
                     "level":  {"type": ["number", "string"], "description": "Trigger level in volts"},
+                },
+                "required": [],
+            },
+        ),
+        types.Tool(
+            name="set_trigger_options",
+            description=(
+                "Set trigger sweep, holdoff, or coupling on supported scopes. "
+                "sweep: AUTO (keeps acquiring without a trigger) or NORM (acquires only on a trigger); "
+                "arm a single capture with the single tool instead. "
+                "holdoff_s: time after a trigger before the next one is accepted, in seconds. "
+                "coupling: AC, DC, LFR (low-frequency reject) or HFR (high-frequency reject). "
+                "Coupling requires an analog-channel edge trigger; holdoff is unavailable for some trigger types. "
+                "Commands are sent only for the given settings. Each is read back from the scope; "
+                "a value the scope changed or refused is an error. "
+                "Returns sweep, holdoff, coupling and trigger status; unavailable settings are null. "
+                "Do not call concurrently with any other rigol tool."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "sweep":     {"type": "string", "enum": ["AUTO", "NORM"]},
+                    "holdoff_s": {"type": ["number", "string"], "description": "Holdoff in seconds, e.g. 0.001"},
+                    "coupling":  {"type": "string", "enum": ["AC", "DC", "LFR", "HFR"]},
+                },
+                "required": [],
+            },
+        ),
+        types.Tool(
+            name="set_acquisition",
+            description=(
+                "Set how samples are acquired. "
+                "acquisition_type: NORM, PEAK (peak detect), AVER (average), or HRES "
+                "(high resolution, DS1000Z and MHO900/MHO98). "
+                "averages: a power of two, up to 1024 on DS1000Z or 65536 on DHO and MHO900/MHO98; "
+                "used when the type is AVER. "
+                "memory_depth: AUTO, a number of points, or a value such as 10k, 1M or 25M. Which "
+                "depths exist depends on the model, the channels in use, the acquisition type and the "
+                "timebase. Commands are sent only for the given settings; related settings may also "
+                "change on the scope. Fixed values are read back; a value "
+                "the scope did not take is an error. AUTO mode cannot always be verified; "
+                "memory_depth_verification reports confirmed, unavailable, or null if not requested. "
+                "Returns type, averages, memory depth and sample rate. "
+                "Do not call concurrently with any other rigol tool."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "acquisition_type": {"type": "string", "enum": ["NORM", "PEAK", "AVER", "HRES"]},
+                    "averages":         {"type": ["integer", "string"], "description": "2, 4, 8, ... 65536"},
+                    "memory_depth":     {"type": ["string", "number"], "description": "AUTO, 10k, 1M, or points"},
+                },
+                "required": [],
+            },
+        ),
+        types.Tool(
+            name="wait_for_trigger",
+            description=(
+                "Wait until the running scope reports a trigger (status TD), for up to timeout_s "
+                "seconds (default 5, at most 120). Returns triggered (true, false, or null for STOP), the last trigger "
+                "status and the time waited. No trigger within the time is a result, not an error: "
+                "WAIT (normal sweep) or AUTO (auto sweep) means the scope runs without a trigger. "
+                "The status can be null if no reading was made in time. STOP is reported separately; "
+                "this tool does not establish whether a single capture completed. "
+                "Communication errors are reported separately from a trigger timeout. "
+                "Do not call concurrently with any other rigol tool."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "timeout_s": {"type": ["number", "string"], "description": "Longest wait in seconds"},
                 },
                 "required": [],
             },
@@ -489,12 +562,21 @@ async def call_tool(name: str, arguments: dict) -> list[types.ContentBlock]:
     await asyncio.sleep(0)
     if _worker is None or _worker_users == 0:
         raise RuntimeError("Instrument worker is not running")
-    # Cancellation propagates to the concurrent Future: queued tools are skipped,
-    # while a running tool keeps its place until all instrument work is complete.
-    return await asyncio.wrap_future(_worker.submit(_dispatch_tool, name, arguments))
+    # Running configuration jobs finish their cleanup; the read-only trigger wait
+    # can stop between queries when the requesting client cancels.
+    cancel_event = Event() if name == "wait_for_trigger" else None
+    if cancel_event is None:
+        future = _worker.submit(_dispatch_tool, name, arguments)
+    else:
+        future = _worker.submit(_dispatch_tool, name, arguments, cancel_event=cancel_event)
+    try:
+        return await asyncio.wrap_future(future)
+    finally:
+        if cancel_event is not None:
+            cancel_event.set()
 
 
-async def _dispatch_tool(name: str, arguments: dict) -> list[types.ContentBlock]:
+async def _dispatch_tool(name: str, arguments: dict, *, cancel_event=None) -> list[types.ContentBlock]:
     """Execute a complete tool on the instrument thread."""
     global _last_call_time
     if name == "disconnect":
@@ -609,6 +691,32 @@ async def _dispatch_tool(name: str, arguments: dict) -> list[types.ContentBlock]
         if warnings:
             state["trigger"]["warnings"] = warnings
         return [types.TextContent(type="text", text=json.dumps(state["trigger"], indent=2))]
+
+    if name == "set_trigger_options":
+        holdoff = arguments.get("holdoff_s")
+        result = await _call(
+            set_trigger_options,
+            sweep=arguments.get("sweep"),
+            holdoff_s=float(holdoff) if holdoff is not None else None,
+            coupling=arguments.get("coupling"),
+        )
+        return [types.TextContent(type="text", text=json.dumps(result, indent=2))]
+
+    if name == "set_acquisition":
+        averages = arguments.get("averages")
+        result = await _call(
+            set_acquisition,
+            acquisition_type=arguments.get("acquisition_type"),
+            averages=int(averages) if averages is not None else None,
+            memory_depth=arguments.get("memory_depth"),
+        )
+        return [types.TextContent(type="text", text=json.dumps(result, indent=2))]
+
+    if name == "wait_for_trigger":
+        timeout = arguments.get("timeout_s")
+        result = await _call(wait_for_trigger, timeout_s=float(timeout) if timeout is not None else 5.0,
+                             cancel_event=cancel_event, _retry=False)
+        return [types.TextContent(type="text", text=json.dumps(result, indent=2))]
 
     if name == "measure":
         value = await _call(measure, arguments["channel"], arguments["item"])
