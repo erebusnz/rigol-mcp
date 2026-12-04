@@ -10,6 +10,7 @@ import ssl
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
+from threading import Event
 
 
 import asyncio
@@ -287,14 +288,15 @@ async def list_tools() -> list[types.Tool]:
         types.Tool(
             name="set_trigger_options",
             description=(
-                "Set how the trigger behaves, for any trigger type. "
+                "Set trigger sweep, holdoff, or coupling on supported scopes. "
                 "sweep: AUTO (keeps acquiring without a trigger) or NORM (acquires only on a trigger); "
                 "arm a single capture with the single tool instead. "
                 "holdoff_s: time after a trigger before the next one is accepted, in seconds. "
                 "coupling: AC, DC, LFR (low-frequency reject) or HFR (high-frequency reject). "
-                "Only the given settings change. Each is read back from the scope; a value the scope "
-                "changed or refused is an error. Setting the sweep does not start a stopped scope. "
-                "Returns sweep, holdoff, coupling and the trigger status. DHO series only. "
+                "Coupling requires an analog-channel edge trigger; holdoff is unavailable for some trigger types. "
+                "Commands are sent only for the given settings. Each is read back from the scope; "
+                "a value the scope changed or refused is an error. "
+                "Returns sweep, holdoff, coupling and trigger status; unavailable settings are null. "
                 "Do not call concurrently with any other rigol tool."
             ),
             inputSchema={
@@ -311,19 +313,23 @@ async def list_tools() -> list[types.Tool]:
             name="set_acquisition",
             description=(
                 "Set how samples are acquired. "
-                "acquisition_type: NORM, PEAK (peak detect) or AVER (average). "
-                "averages: a power of two from 2 to 65536; used when the type is AVER. "
+                "acquisition_type: NORM, PEAK (peak detect), AVER (average), or HRES "
+                "(high resolution, DS1000Z and MHO900/MHO98). "
+                "averages: a power of two, up to 1024 on DS1000Z or 65536 on DHO and MHO900/MHO98; "
+                "used when the type is AVER. "
                 "memory_depth: AUTO, a number of points, or a value such as 10k, 1M or 25M. Which "
                 "depths exist depends on the model, the channels in use, the acquisition type and the "
-                "timebase. Only the given settings change. Each is read back from the scope; a value "
-                "the scope did not take is an error that names what the scope is set to. "
-                "Returns type, averages, memory depth and sample rate. DHO series only. "
+                "timebase. Commands are sent only for the given settings; related settings may also "
+                "change on the scope. Fixed values are read back; a value "
+                "the scope did not take is an error. AUTO mode cannot always be verified; "
+                "memory_depth_verification reports confirmed, unavailable, or null if not requested. "
+                "Returns type, averages, memory depth and sample rate. "
                 "Do not call concurrently with any other rigol tool."
             ),
             inputSchema={
                 "type": "object",
                 "properties": {
-                    "acquisition_type": {"type": "string", "enum": ["NORM", "PEAK", "AVER"]},
+                    "acquisition_type": {"type": "string", "enum": ["NORM", "PEAK", "AVER", "HRES"]},
                     "averages":         {"type": ["integer", "string"], "description": "2, 4, 8, ... 65536"},
                     "memory_depth":     {"type": ["string", "number"], "description": "AUTO, 10k, 1M, or points"},
                 },
@@ -333,12 +339,13 @@ async def list_tools() -> list[types.Tool]:
         types.Tool(
             name="wait_for_trigger",
             description=(
-                "Wait until the running scope reports a trigger (status TD), for at most timeout_s "
-                "seconds (default 5, at most 120). Returns triggered (true or false), the last trigger "
+                "Wait until the running scope reports a trigger (status TD), for up to timeout_s "
+                "seconds (default 5, at most 120). Returns triggered (true, false, or null for STOP), the last trigger "
                 "status and the time waited. No trigger within the time is a result, not an error: "
                 "WAIT (normal sweep) or AUTO (auto sweep) means the scope runs without a trigger. "
-                "A stopped scope is reported at once. Use after changing the signal or the trigger "
-                "settings and before measuring. DHO series only. "
+                "The status can be null if no reading was made in time. STOP is reported separately; "
+                "this tool does not establish whether a single capture completed. "
+                "Communication errors are reported separately from a trigger timeout. "
                 "Do not call concurrently with any other rigol tool."
             ),
             inputSchema={
@@ -555,12 +562,21 @@ async def call_tool(name: str, arguments: dict) -> list[types.ContentBlock]:
     await asyncio.sleep(0)
     if _worker is None or _worker_users == 0:
         raise RuntimeError("Instrument worker is not running")
-    # Cancellation propagates to the concurrent Future: queued tools are skipped,
-    # while a running tool keeps its place until all instrument work is complete.
-    return await asyncio.wrap_future(_worker.submit(_dispatch_tool, name, arguments))
+    # Running configuration jobs finish their cleanup; the read-only trigger wait
+    # can stop between queries when the requesting client cancels.
+    cancel_event = Event() if name == "wait_for_trigger" else None
+    if cancel_event is None:
+        future = _worker.submit(_dispatch_tool, name, arguments)
+    else:
+        future = _worker.submit(_dispatch_tool, name, arguments, cancel_event=cancel_event)
+    try:
+        return await asyncio.wrap_future(future)
+    finally:
+        if cancel_event is not None:
+            cancel_event.set()
 
 
-async def _dispatch_tool(name: str, arguments: dict) -> list[types.ContentBlock]:
+async def _dispatch_tool(name: str, arguments: dict, *, cancel_event=None) -> list[types.ContentBlock]:
     """Execute a complete tool on the instrument thread."""
     global _last_call_time
     if name == "disconnect":
@@ -698,7 +714,8 @@ async def _dispatch_tool(name: str, arguments: dict) -> list[types.ContentBlock]
 
     if name == "wait_for_trigger":
         timeout = arguments.get("timeout_s")
-        result = await _call(wait_for_trigger, timeout_s=float(timeout) if timeout is not None else 5.0)
+        result = await _call(wait_for_trigger, timeout_s=float(timeout) if timeout is not None else 5.0,
+                             cancel_event=cancel_event, _retry=False)
         return [types.TextContent(type="text", text=json.dumps(result, indent=2))]
 
     if name == "measure":

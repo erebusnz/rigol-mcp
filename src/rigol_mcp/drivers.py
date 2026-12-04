@@ -83,11 +83,18 @@ class ScopeDriver:
     # length, so the complete range must be selected again before each preamble check.
     preamble_tracks_selected_range: bool = False
     supports_acquisition_info: bool = False
-    # Trigger sweep/holdoff/coupling, acquisition type/averages/depth, waiting for a trigger
+    supports_trigger_options: bool = False
     supports_acquisition_settings: bool = False
+    supports_trigger_wait: bool = False
     holdoff_range_s: tuple[float, float] = (0.0, 0.0)
     max_averages: int = 0
+    acquisition_types: frozenset[str] = frozenset()
+    holdoff_unavailable_modes: frozenset[str] = frozenset()
     single_source_items: frozenset[str] = frozenset()
+
+    def memory_depth_token(self, points: int) -> str:
+        """Format a fixed memory depth in the family's documented SCPI dialect."""
+        return str(points)
 
     def acquisition_info(self, scope) -> dict:
         if not self.supports_acquisition_info:
@@ -249,6 +256,13 @@ class DS1000ZDriver(RawMemoryTransfer, ScopeDriver):
     name = "DS1000Z"
     memory_chunk_points = 250_000
     supports_acquisition_info = True
+    supports_trigger_options = True
+    supports_acquisition_settings = True
+    supports_trigger_wait = True
+    holdoff_range_s = (16e-9, 10.0)
+    max_averages = 1024
+    acquisition_types = frozenset({"NORM", "PEAK", "AVER", "HRES"})
+    holdoff_unavailable_modes = frozenset({"VID", "TIM", "SET", "NEDG", "RS232", "IIC", "SPI"})
     single_source_items = _COMMON_SINGLE_SOURCE_ITEMS | {"VARIANCE"}
 
     two_source_items = frozenset({"RDELAY", "FDELAY", "RPHASE", "FPHASE"})
@@ -289,6 +303,15 @@ class ModernRigolDriver(ScopeDriver):
     MHO900/MHO98 programming guides: acquisition section 3.3, cursors 3.8,
     display 3.9, measurements 3.17, and waveforms 3.28. See docs/hardware-support.md for sources.
     """
+
+    holdoff_range_s = (8e-9, 10.0)
+    max_averages = 65536
+
+    def memory_depth_token(self, points: int) -> str:
+        for suffix, factor in (("M", 1_000_000), ("k", 1_000)):
+            if points % factor == 0:
+                return f"{points // factor}{suffix}"
+        return str(points)
 
     # These families expose a 4-way matrix combining
     # rising/falling edges on each source. DS1000Z names (rise-to-rise, fall-to-fall) map
@@ -346,10 +369,13 @@ class DHODriver(RawMemoryTransfer, ModernRigolDriver):
 
     name = "DHO"
     single_source_items = _COMMON_SINGLE_SOURCE_ITEMS | {"VARIANCE"}
-    # DHO800/900 programming guide 3.3 and 3.27; verified on a DHO804, firmware 00.01.01
+    supports_trigger_options = True
     supports_acquisition_settings = True
-    holdoff_range_s = (8e-9, 10.0)
-    max_averages = 65536
+    supports_trigger_wait = True
+    acquisition_types = frozenset({"NORM", "PEAK", "AVER"})
+    holdoff_unavailable_modes = frozenset({
+        "VID", "TIM", "SET", "NEDG", "RS232", "IIC", "SPI", "CAN", "LIN", "FLEX", "IIS", "M1553",
+    })
     supports_acquisition_info = True
     # RAW export verified on DHO804 firmware 00.01.01 over LAN (docs/hardware-support.md).
     memory_chunk_points = 250_000
@@ -416,6 +442,13 @@ class MHO900Driver(ModernRigolDriver):
 
     name = "MHO900"
     supports_acquisition_info = True
+    supports_trigger_options = True
+    supports_acquisition_settings = True
+    supports_trigger_wait = True
+    acquisition_types = frozenset({"NORM", "PEAK", "AVER", "HRES"})
+    holdoff_unavailable_modes = frozenset({
+        "VID", "TIM", "NEDG", "RS232", "IIC", "SPI", "CAN", "LIN", "FLEX", "IIS", "M1553",
+    })
     single_source_items = _COMMON_SINGLE_SOURCE_ITEMS
 
     def validate_channel_configuration(self, scope, channel, *, display, vertical):

@@ -1,10 +1,4 @@
-"""Trigger options, acquisition settings and waiting for a trigger.
-
-The fake scope behaves as a DHO804 (firmware 00.01.01) did on the bench: a memory depth
-above what it can give is replaced by the deepest available one and a holdoff beyond its
-range by the limit, both without an error; an invalid average count is replaced by 2 with
-error -200.
-"""
+"""Trigger and acquisition settings for supported scope families."""
 
 import json
 from types import SimpleNamespace
@@ -16,15 +10,23 @@ import rigol_mcp.server as srv
 from tests.conftest import FakeScope
 
 DHO = "RIGOL TECHNOLOGIES,DHO804,DHO8A000000000,00.01.01"
+MHO = "RIGOL TECHNOLOGIES,MHO954,MHO9A000000000,00.01.00"
+MHO98 = "RIGOL TECHNOLOGIES,MHO98,MHO9A000000000,00.01.00"
+DS = FakeScope.DEFAULT_IDN
 DEPTHS = {"1k": 1e3, "10k": 1e4, "100k": 1e5, "1M": 1e6, "10M": 1e7, "25M": 2.5e7}
+DS_DEPTHS = {"12000", "120000", "1200000", "12000000", "24000000"}
 
 
 class SettingsScope(FakeScope):
-    """A scope that keeps the settings written to it, with the DHO804's quiet corrections."""
+    """A scope that keeps settings and can simulate silent depth corrections."""
 
     def __init__(self, idn=DHO, status="TD", **state):
         super().__init__(responses={"*IDN?": idn})
-        self.state = {":TRIGger:SWEep": "AUTO", ":TRIGger:HOLDoff": "8.000000E-9", ":TRIGger:COUPling": "DC",
+        self.is_ds = idn == DS
+        self.timeout = 30_000
+        self.queries = []
+        self.state = {":TRIGger:MODE": "EDGE", ":TRIGger:EDGE:SOURce": "CHAN1",
+                      ":TRIGger:SWEep": "AUTO", ":TRIGger:HOLDoff": "8.000000E-9", ":TRIGger:COUPling": "DC",
                       ":ACQuire:TYPE": "NORM", ":ACQuire:AVERages": "2", ":ACQuire:MDEPth": "1.0000E+04"}
         self.state.update(state)
         self.status = status if isinstance(status, list) else [status]
@@ -37,7 +39,9 @@ class SettingsScope(FakeScope):
             self.state[key] = f"{min(float(value), 10.0):.6E}"
         elif key == ":ACQuire:MDEPth":
             if value == "AUTO":
-                self.state[key] = "7.8125E+05"
+                self.state[key] = "AUTO" if self.is_ds else "7.8125E+05"
+            elif self.is_ds and value in DS_DEPTHS:
+                self.state[key] = value
             elif value in DEPTHS:
                 self.state[key] = f"{DEPTHS[value]:.4E}"
             elif value == "50M":            # more than it has: the deepest available, no error
@@ -55,6 +59,7 @@ class SettingsScope(FakeScope):
 
     def query(self, cmd):
         key = cmd.strip()
+        self.queries.append(key)
         if key == ":SYSTem:ERRor?":
             return self.errors.pop(0) if self.errors else '0,"No error"'
         if key == ":TRIGger:STATus?":
@@ -88,6 +93,36 @@ def test_trigger_options_change_only_what_is_given():
     scope = SettingsScope()
     acq.set_trigger_options(scope, coupling="AC")
     assert scope.written == [":TRIGger:COUPling AC"]
+
+
+@pytest.mark.parametrize("mode,source,holdoff_available", [
+    ("IIC", "CHAN1", False),
+    ("PULS", "CHAN1", True),
+    ("EDGE", "EXT", True),
+])
+def test_sweep_skips_unavailable_trigger_queries(mode, source, holdoff_available):
+    scope = SettingsScope()
+    scope.state[":TRIGger:MODE"] = mode
+    scope.state[":TRIGger:EDGE:SOURce"] = source
+    result = acq.set_trigger_options(scope, sweep="NORM")
+    assert result["coupling"] is None
+    assert (result["holdoff_s"] is not None) == holdoff_available
+    assert ":TRIGger:COUPling?" not in scope.queries
+    assert (":TRIGger:HOLDoff?" in scope.queries) == holdoff_available
+
+
+@pytest.mark.parametrize("mode,source,option", [
+    ("IIC", "CHAN1", {"holdoff_s": 0.001}),
+    ("PULS", "CHAN1", {"coupling": "AC"}),
+    ("EDGE", "EXT", {"coupling": "AC"}),
+])
+def test_unavailable_trigger_option_rejected_before_any_write(mode, source, option):
+    scope = SettingsScope()
+    scope.state[":TRIGger:MODE"] = mode
+    scope.state[":TRIGger:EDGE:SOURce"] = source
+    with pytest.raises(ValueError, match="holdoff|coupling"):
+        acq.set_trigger_options(scope, sweep="NORM", **option)
+    assert scope.written == []
 
 
 @pytest.mark.parametrize("arguments, message", [
@@ -127,7 +162,8 @@ def test_acquisition_set_and_read_back():
     result = acq.set_acquisition(scope, acquisition_type="averages", averages=16, memory_depth="1M")
     assert scope.written == [":ACQuire:TYPE AVER", ":ACQuire:AVERages 16", ":ACQuire:MDEPth 1M"]
     assert result == {"acquisition_type": "AVER", "averages": "16", "memory_depth_points": 1e6,
-                      "memory_depth_requested": 1_000_000, "sample_rate_hz": 1.25e6}
+                      "memory_depth_requested": 1_000_000, "memory_depth_verification": "confirmed",
+                      "sample_rate_hz": 1.25e6}
 
 
 @pytest.mark.parametrize("given, sent", [(10000, "10k"), ("10k", "10k"), (1e6, "1M"), ("25m", "25M"),
@@ -140,13 +176,70 @@ def test_memory_depth_forms(given, sent):
 
 
 def test_auto_depth_reports_what_the_scope_chose():
-    assert acq.set_acquisition(SettingsScope(), memory_depth="AUTO")["memory_depth_points"] == 781250.0
+    result = acq.set_acquisition(SettingsScope(), memory_depth="AUTO")
+    assert result["memory_depth_points"] == 781250.0
+    assert result["memory_depth_verification"] == "unavailable"
+
+
+def test_auto_depth_is_not_claimed_verified_if_the_scope_ignores_it():
+    scope = SettingsScope()
+    scope.write = lambda cmd: scope.written.append(cmd)
+    result = acq.set_acquisition(scope, memory_depth="AUTO")
+    assert result["memory_depth_points"] == 10000
+    assert result["memory_depth_verification"] == "unavailable"
+
+
+def test_ds_auto_readback_is_reported_without_nan():
+    result = acq.set_acquisition(SettingsScope(idn=DS), memory_depth="AUTO")
+    assert result["memory_depth_points"] is None
+    assert result["memory_depth_verification"] == "confirmed"
+    json.dumps(result, allow_nan=False)
+
+
+def test_ds_depth_uses_the_documented_integer_form():
+    scope = SettingsScope(idn=DS)
+    result = acq.set_acquisition(scope, memory_depth="1.2M")
+    assert scope.written == [":ACQuire:MDEPth 1200000"]
+    assert result["memory_depth_points"] == 1_200_000
+
+
+@pytest.mark.parametrize("idn", [DS, MHO, MHO98])
+def test_high_resolution_is_available_on_ds_and_mho(idn):
+    scope = SettingsScope(idn=idn)
+    assert acq.set_acquisition(scope, acquisition_type="HRES")["acquisition_type"] == "HRES"
+
+
+@pytest.mark.parametrize("idn,minimum,maximum", [
+    (DS, 16e-9, 1024), (DHO, 8e-9, 65536), (MHO, 8e-9, 65536), (MHO98, 8e-9, 65536),
+])
+def test_family_limit_boundaries_are_accepted(idn, minimum, maximum):
+    scope = SettingsScope(idn=idn)
+    assert acq.set_trigger_options(scope, holdoff_s=minimum)["holdoff_s"] == minimum
+    assert acq.set_acquisition(scope, averages=maximum)["averages"] == str(maximum)
+
+
+@pytest.mark.parametrize("option", [{"averages": 2048}, {"holdoff_s": 8e-9}])
+def test_ds_limits_are_checked_before_any_write(option):
+    scope = SettingsScope(idn=DS)
+    with pytest.raises(ValueError):
+        if "averages" in option:
+            acq.set_acquisition(scope, acquisition_type="NORM", **option)
+        else:
+            acq.set_trigger_options(scope, sweep="AUTO", **option)
+    assert scope.written == []
 
 
 def test_depth_the_scope_replaces_without_an_error_is_an_error():
     scope = SettingsScope()
     with pytest.raises(RuntimeError, match="requested 50M, the scope is now at 2.5000E\\+07 points"):
         acq.set_acquisition(scope, memory_depth="50M")
+
+
+def test_nearby_but_different_memory_depth_is_not_confirmed():
+    scope = SettingsScope()
+    scope.write = lambda cmd: scope.written.append(cmd)
+    with pytest.raises(RuntimeError, match="Memory depth readback mismatch"):
+        acq.set_acquisition(scope, memory_depth=10001)
 
 
 def test_depth_the_scope_refuses_is_an_error():
@@ -213,7 +306,70 @@ def test_no_trigger_is_a_result(status):
 
 def test_a_stopped_scope_is_reported_at_once():
     result = acq.wait_for_trigger(SettingsScope(status="STOP"), timeout_s=30)
-    assert result["triggered"] is False and result["waited_s"] == 0.4 and "stopped" in result["note"]
+    assert result["triggered"] is None and result["waited_s"] == 0.4 and "stopped" in result["note"]
+
+
+def test_single_capture_stop_does_not_claim_it_failed_to_trigger():
+    result = acq.wait_for_trigger(SettingsScope(status=["WAIT", "STOP"]), timeout_s=2)
+    assert result["status"] == "STOP" and result["triggered"] is None
+    assert "single capture" in result["note"]
+
+
+def test_short_timeout_does_not_query_after_the_deadline():
+    scope = SettingsScope(status="TD")
+    result = acq.wait_for_trigger(scope, timeout_s=0.1)
+    assert result["triggered"] is False and result["status"] is None
+    assert ":TRIGger:STATus?" not in scope.queries
+    assert scope.timeout == 30_000
+
+
+def test_slow_identification_uses_the_same_deadline(no_sleep):
+    scope = SettingsScope(status="TD")
+    original = scope.query
+
+    def delayed_query(cmd):
+        if cmd == "*IDN?":
+            no_sleep[0] += 0.6
+        return original(cmd)
+
+    scope.query = delayed_query
+    result = acq.wait_for_trigger(scope, timeout_s=0.5)
+    assert result["triggered"] is False and result["status"] is None
+    assert ":TRIGger:STATus?" not in scope.queries
+    assert scope.timeout == 30_000
+
+
+def test_late_trigger_is_not_counted_and_query_timeout_is_restored(no_sleep):
+    scope = SettingsScope(status="TD")
+    original = scope.query
+    observed_timeouts = []
+
+    def delayed_query(cmd):
+        if cmd == ":TRIGger:STATus?":
+            observed_timeouts.append(scope.timeout)
+            no_sleep[0] += 0.2
+        return original(cmd)
+
+    scope.query = delayed_query
+    result = acq.wait_for_trigger(scope, timeout_s=0.5)
+    assert result["triggered"] is False and result["status"] is None
+    assert observed_timeouts[0] <= 101
+    assert scope.timeout == 30_000
+
+
+def test_query_error_restores_scope_timeout():
+    scope = SettingsScope()
+    original = scope.query
+
+    def failing_query(cmd):
+        if cmd == ":TRIGger:STATus?":
+            raise OSError("communication failed")
+        return original(cmd)
+
+    scope.query = failing_query
+    with pytest.raises(OSError, match="communication failed"):
+        acq.wait_for_trigger(scope, timeout_s=1)
+    assert scope.timeout == 30_000
 
 
 @pytest.mark.parametrize("timeout", [0, -1, 121, float("inf"), float("nan"), True])
@@ -229,12 +385,22 @@ def test_wait_timeout_is_checked(timeout):
     lambda s: acq.set_acquisition(s, memory_depth="10k"),
     lambda s: acq.wait_for_trigger(s),
 ])
-@pytest.mark.parametrize("idn", [FakeScope.DEFAULT_IDN, "RIGOL TECHNOLOGIES,MHO954,MHO9A000000000,00.01.00"])
-def test_other_families_are_refused_before_any_io(call, idn):
-    scope = SettingsScope(idn=idn)
+def test_unsupported_capability_is_refused_before_io(call, monkeypatch):
+    scope = SettingsScope()
+    monkeypatch.setattr(acq, "get_driver", lambda _: SimpleNamespace(name="unsupported"))
     with pytest.raises(NotImplementedError, match="not implemented for"):
         call(scope)
-    assert scope.written == []
+    assert scope.written == [] and scope.queries == []
+
+
+@pytest.mark.parametrize("idn", [DHO, DS, MHO, MHO98])
+def test_supported_families_can_use_all_three_tools(idn):
+    scope = SettingsScope(idn=idn)
+    assert acq.set_trigger_options(scope, sweep="NORM")["sweep"] == "NORM"
+    depth = "12k" if idn == DS else "10k"
+    result = acq.set_acquisition(scope, averages=64, memory_depth=depth)
+    assert result["averages"] == "64" and result["memory_depth_verification"] == "confirmed"
+    assert acq.wait_for_trigger(scope, timeout_s=1)["triggered"] is True
 
 
 async def test_tools_through_the_server(monkeypatch):
