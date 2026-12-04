@@ -177,8 +177,8 @@ def test_restoration_failure_reported(tmp_path):
 
 
 def test_unsupported_family(tmp_path):
-    scope = FakeScope({"*IDN?": "RIGOL TECHNOLOGIES,DHO924S,serial,firmware"})
-    with pytest.raises(ValueError, match="unsupported for DHO"):
+    scope = FakeScope({"*IDN?": "RIGOL TECHNOLOGIES,MHO934,serial,firmware"})
+    with pytest.raises(ValueError, match="unsupported for MHO900"):
         mem.export_acquisition(scope, output_dir=tmp_path)
     assert not scope.written
 
@@ -422,21 +422,204 @@ def test_export_rejects_corrupt_length_before_reading_payload(tmp_path):
 
 
 def test_info_reports_unsupported_dialect_without_memory_queries(monkeypatch):
-    from rigol_mcp.drivers import DHO
-    monkeypatch.setattr(sc, "_driver", DHO)
+    from rigol_mcp.drivers import ScopeDriver
 
-    class DHOScope(MemoryScope):
+    class NoAcquisitionInfo(ScopeDriver):
+        name = "STUB"
+
+    monkeypatch.setattr(sc, "_driver", NoAcquisitionInfo())
+
+    class StubScope(MemoryScope):
         def query(self, cmd):
             assert not cmd.startswith(":ACQ:")
-            if cmd == "*IDN?":
-                return "RIGOL TECHNOLOGIES,DHO924S,serial,firmware"
             return super().query(cmd)
 
-    scope = DHOScope()
+    scope = StubScope()
     result = mem.get_acquisition_info(scope)
     assert result["supported_transfer_modes"] == ["screen"]
-    assert result["dialect"] == "DHO" and result["warnings"]
+    assert result["dialect"] == "STUB" and result["warnings"]
     assert not scope.written
+
+
+def test_info_reports_family_without_raw_export(monkeypatch):
+    from rigol_mcp.drivers import MHO900
+    monkeypatch.setattr(sc, "_driver", MHO900)
+    result = mem.get_acquisition_info(MemoryScope())
+    assert result["supported_transfer_modes"] == ["screen"]
+    assert result["warnings"] == ["RAW export not implemented for MHO900"]
+
+
+class DHOMemoryScope(MemoryScope):
+    """DHO WORD transfers with a read window that resets on entry to RAW."""
+
+    def __init__(self, points=500_003, depth=None, **kwargs):
+        super().__init__(points=points, **kwargs)
+        self.depth = str(points) if depth is None else depth
+        self.preamble_format = 1
+        self.range_error = False
+
+    @staticmethod
+    def sample(index):
+        return (32768 + index % 1021).to_bytes(2, "little")
+
+    def query(self, cmd):
+        if cmd == "*IDN?":
+            return "RIGOL TECHNOLOGIES,DHO804,DHO8A000000000,00.01.01"
+        if cmd == ":ACQ:MDEP?":
+            return self.depth
+        if cmd == ":SYSTem:ERRor?" and self.range_error:
+            self.range_error = False
+            return '-200,"Execution error"'
+        if cmd in (":WAV:POIN?", ":WAV:PRE?"):
+            selected = int(self.transfer["STOP"]) - int(self.transfer["STAR"]) + 1
+            if cmd == ":WAV:POIN?":
+                return str(selected)
+            return f"{self.preamble_format},2,{selected},1,5e-7,-0.08,0,6.6667e-6,0,32768"
+        return super().query(cmd)
+
+    def write(self, cmd):
+        if cmd == ":WAV:MODE RAW" and self.transfer["MODE"] == "NORM" and not self.reject_raw:
+            self.transfer.update(STAR="1", STOP=str(self.points))
+        if (cmd.startswith((":WAV:STAR ", ":WAV:STOP ")) and self.transfer["MODE"] == "RAW"
+                and int(cmd.split()[-1]) > self.points):
+            FakeScope.write(self, cmd)
+            self.range_error = True
+            return
+        if cmd == ":WAV:DATA?":
+            FakeScope.write(self, cmd)
+            start, stop = int(self.transfer["STAR"]), int(self.transfer["STOP"])
+            self.reads.append((self.transfer["SOUR"], start, stop))
+            self.load(make_block(b"".join(self.sample(i) for i in range(start - 1, stop))))
+        else:
+            super().write(cmd)
+
+
+@pytest.fixture
+def dho(monkeypatch):
+    from rigol_mcp.drivers import DHO
+    monkeypatch.setattr(sc, "_driver", DHO)
+    return DHO
+
+
+def test_dho_export_is_complete_little_endian_uint16(tmp_path, dho):
+    scope = DHOMemoryScope(points=500_003, depth="5.0000E+05")
+    scope.disabled = {"CHAN3", "CHAN4"}
+    result = mem.export_acquisition(scope, output_dir=tmp_path)
+    saved = manifest(result)
+    assert result["complete"] and result["error"] is None
+    assert saved["transfer_format"] == "WORD" and saved["dtype"] == "<u2"
+    assert saved["value_formula"].startswith("(uint16_sample ")
+    assert saved["transfer_settings_restored"] and scope.transfer == scope.original
+    for ch in ("CHAN1", "CHAN2"):
+        meta = saved["channels"][ch]
+        assert [r[1:] for r in scope.reads if r[0] == ch] == [
+            (1, 250000), (250001, 500000), (500001, 500003)]
+        data = (Path(result["manifest_path"]).parent / meta["file"]).read_bytes()
+        assert len(data) == 2 * scope.points
+        assert data == b"".join(scope.sample(i) for i in range(scope.points))
+        assert meta["points"] == meta["expected_points"] == scope.points
+        assert meta["preamble"]["points"] == scope.points  # the whole record, not the last chunk
+        assert meta["duration_s"] == pytest.approx((scope.points - 1) * 5e-7)
+        pre = meta["preamble"]
+        assert (32768 + 150 - pre["yorigin"] - pre["yreference"]) * pre["yincrement"] == pytest.approx(150 * 6.6667e-6)
+    assert all(cmd.startswith(":WAV:") for cmd in scope.written)
+
+
+@pytest.mark.parametrize("start,stop", [(1_001, 2_000), (250_001, 500_000)])
+def test_dho_export_resets_a_stale_raw_range(tmp_path, dho, start, stop):
+    scope = DHOMemoryScope(points=100_000, depth="1.0000E+05")
+    scope.transfer.update(MODE="RAW", STAR=str(start), STOP=str(stop))
+    saved = scope.transfer.copy()
+    assert int(scope.query(":WAV:POIN?")) == stop - start + 1
+    result = mem.export_acquisition(scope, ["CHAN1"], tmp_path)
+    assert result["complete"] and result["channels"]["CHAN1"]["points"] == 100_000
+    assert scope.reads == [("CHAN1", 1, 100_000)]
+    if stop <= scope.points:
+        assert result["transfer_settings_restored"] and scope.transfer == saved
+    else:
+        assert not result["transfer_settings_restored"]
+
+
+def test_dho_export_requires_a_real_mode_transition(tmp_path, dho):
+    class StuckInRaw(DHOMemoryScope):
+        def write(self, cmd):
+            if cmd != ":WAV:MODE NORM":
+                super().write(cmd)
+
+    scope = StuckInRaw(points=500_003, depth="5.0000E+05")
+    scope.transfer.update(MODE="RAW", STAR="1", STOP="500000")
+    result = mem.export_acquisition(scope, ["CHAN1"], tmp_path)
+    assert not result["complete"] and not scope.reads
+    assert "requested NORM" in result["error"] and "RAW" in result["error"]
+
+
+def test_dho_export_accepts_a_rounded_up_depth(tmp_path, dho):
+    scope = DHOMemoryScope(points=500_007, depth="5.0001E+05")
+    result = mem.export_acquisition(scope, ["CHAN1"], tmp_path)
+    assert result["complete"] and result["channels"]["CHAN1"]["points"] == scope.points
+    assert scope.reads[-1] == ("CHAN1", 500_001, 500_007)
+
+
+@pytest.mark.parametrize("points,depth", [
+    (500_006, "5.0000E+05"), (500_003, "500000"), (999_994, "1.0000E+06"),
+])
+def test_dho_export_reports_inconsistent_depth_before_reading(tmp_path, dho, points, depth):
+    scope = DHOMemoryScope(points=points, depth=depth)
+    result = mem.export_acquisition(scope, ["CHAN1"], tmp_path)
+    assert not result["complete"] and not scope.reads
+    assert f"CHAN1 reported {points:,} waveform points (:WAV:POIN?)" in result["error"]
+    assert f"memory depth of {depth} (:ACQ:MDEP?)" in result["error"]
+
+
+def test_dho_export_reports_preamble_point_limit_before_reading(tmp_path, dho):
+    class LimitedPreamble(DHOMemoryScope):
+        def query(self, cmd):
+            if cmd == ":WAV:PRE?":
+                return "1,2,50000000,1,5e-7,-0.08,0,6.6667e-6,0,32768"
+            return super().query(cmd)
+
+    scope = LimitedPreamble(points=62_500_000, depth="6.2500E+07")
+    result = mem.export_acquisition(scope, ["CHAN1"], tmp_path)
+    assert not result["complete"] and not scope.reads
+    assert "CHAN1 reported 62,500,000 waveform points (:WAV:POIN?)" in result["error"]
+    assert "50,000,000 preamble points (:WAV:PRE?)" in result["error"]
+
+
+@pytest.mark.parametrize("depth", ["AUTO", "0", "1.5", "nan"])
+def test_dho_export_needs_a_numeric_record_length(tmp_path, dho, depth):
+    scope = DHOMemoryScope(depth=depth)
+    result = mem.export_acquisition(scope, ["CHAN1"], tmp_path)
+    assert not result["complete"] and "memory depth" in result["error"]
+    assert not scope.reads
+
+
+@pytest.mark.parametrize("reply", ["0", "500003.5", "NAN"])
+def test_dho_export_rejects_an_invalid_waveform_count(tmp_path, dho, reply):
+    class InvalidPointCount(DHOMemoryScope):
+        def query(self, cmd):
+            return reply if cmd == ":WAV:POIN?" else super().query(cmd)
+
+    scope = InvalidPointCount()
+    result = mem.export_acquisition(scope, ["CHAN1"], tmp_path)
+    assert not result["complete"] and not scope.reads
+    assert ":WAV:POIN?" in result["error"] and reply in result["error"]
+
+
+def test_dho_export_rejects_a_range_the_scope_did_not_accept(tmp_path, dho):
+    scope = DHOMemoryScope()
+    scope.clamp = True  # the scope keeps STOP at 100 whatever is requested
+    result = mem.export_acquisition(scope, ["CHAN1"], tmp_path)
+    assert not result["complete"] and "requested DHO range 1..500,003" in result["error"]
+    assert "scope selected 1..100" in result["error"]
+    assert not scope.reads
+
+
+def test_dho_export_rejects_byte_format_preamble(tmp_path, dho):
+    scope = DHOMemoryScope()
+    scope.preamble_format = 0
+    result = mem.export_acquisition(scope, ["CHAN1"], tmp_path)
+    assert not result["complete"] and "Invalid RAW WORD preamble" in result["error"]
+    assert not scope.reads
 
 
 @pytest.mark.parametrize("failure", ["visa", "os", "decode"])
