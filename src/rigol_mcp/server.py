@@ -433,7 +433,8 @@ async def list_tools() -> list[types.Tool]:
         types.Tool(
             name="get_waveform",
             description=(
-                "Download and analyse the current waveform for a channel (NORM screen buffer, up to ~1000–1200 points depending on scope). "
+                "Read the waveform currently displayed for one channel in NORM mode "
+                "(up to 1,000 or 1,200 waveform points depending on the model). "
                 "The channel must exist on the connected model. "
                 "Preferred over screenshot for inspecting the trace — the text analysis is "
                 "cheaper and easier to reason over than an image. "
@@ -443,9 +444,8 @@ async def list_tools() -> list[types.Tool]:
                 "Amplitude is judged against the channel's V/div: a trace filling under ~10% of the vertical "
                 "screen is flagged as noise floor and its shape/frequency are not reported, and one filling "
                 "under ~20% gets a low-amplitude warning (reduce V/div and re-capture for a clean signal). "
-                "Set raw_data=true to get screen time/voltage JSON arrays instead; this flag "
-                "only controls representation, not RAW acquisition memory. Use export_acquisition "
-                "for the complete stopped record. "
+                "Set return_points=true for JSON arrays of the displayed waveform's time and voltage points. "
+                "Use export_acquisition for the complete record in stopped acquisition memory. "
                 "If the channel's display is OFF it is auto-enabled first (flagged in the warnings). "
                 "After reading, act on any warnings — if FREQUENCY would be 9.9E37 widen the timebase; "
                 "if edges are not near the DC mean, adjust offset so right edge = N×(period/2) − 6×scale. "
@@ -454,8 +454,15 @@ async def list_tools() -> list[types.Tool]:
             inputSchema={
                 "type": "object",
                 "properties": {
-                    "channel":  {"type": "string", "enum": list(ANALOG_CHANNELS)},
-                    "raw_data": {"type": "boolean", "description": "Return raw time/voltage JSON arrays instead of text analysis (default false)"},
+                    "channel": {"type": "string", "enum": list(ANALOG_CHANNELS)},
+                    "return_points": {
+                        "type": "boolean",
+                        "description": "Return the time and voltage points for the waveform currently displayed on this channel.",
+                    },
+                    "raw_data": {
+                        "type": "boolean", "deprecated": True,
+                        "description": "Legacy alias used when return_points is omitted.",
+                    },
                 },
                 "required": ["channel"],
             },
@@ -731,7 +738,7 @@ async def _dispatch_tool(name: str, arguments: dict, *, cancel_event=None) -> li
 
     if name == "get_waveform":
         data = await _call(get_waveform, arguments["channel"])
-        if arguments.get("raw_data"):
+        if arguments.get("return_points", arguments.get("raw_data", False)):
             return [types.TextContent(type="text", text=json.dumps(data))]
         return [types.TextContent(type="text", text=_describe_waveform(data))]
 

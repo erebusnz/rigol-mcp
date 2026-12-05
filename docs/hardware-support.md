@@ -1,7 +1,7 @@
 # Hardware support
 
-Model capabilities and hardware test results. See the [README](../README.md) for
-setup, usage, and the [series support summary](../README.md#supported-hardware).
+See the [README](../README.md) for setup and usage, the [series support summary](../README.md#supported-hardware)
+for available operations, and [hardware testing](hardware-testing.md) for results by model.
 
 ## Model selection
 
@@ -49,7 +49,7 @@ The Plus models also accept the hyphenated spellings listed on
 MHO934, MHO954, MHO984, and MHO98 use the shared DHO-style SCPI driver.
 Acquisition information includes sample rate, memory depth setting, acquisition
 type, and averages. RAW memory export, digital waveform inputs, and the signal
-generator are unsupported. Hardware testing is pending.
+generator are unsupported. [Hardware testing is pending](hardware-testing.md#test-status-by-model).
 
 Scale/offset changes require a displayed channel or `display=true` in the same
 `set_channel` call. To hide the channel, use a subsequent call. This handles
@@ -62,15 +62,7 @@ sections 3.2 (autoset), 3.3 (acquisition), 3.8 (cursors), 3.9 (display),
 
 ## Hardware tests
 
-| Model | Connection | Tested functions | Report |
-|---|---|---|---|
-| DS1054Z | USB, WinUSB/pyvisa-py | Identification, screen waveform, measurement, screenshot | [PR #1](https://github.com/erebusnz/rigol-mcp/pull/1#issuecomment-4654467429) |
-| DS1104Z | USB, pyvisa-py | Four-channel state and RAW export, acquisition information, channel validation, reconnect, timeout recovery | [PR #3](https://github.com/erebusnz/rigol-mcp/pull/3), [PR #4](https://github.com/erebusnz/rigol-mcp/pull/4), [PR #8](https://github.com/erebusnz/rigol-mcp/pull/8) |
-| DHO924S | LAN, firmware `00.01.05` | Acquisition controls, channel/timebase/trigger configuration, AWG-loopback measurements, cursors, screenshots | `irudoy`, [PR #1](https://github.com/erebusnz/rigol-mcp/pull/1#issuecomment-4650396253) |
-| DHO804 | Not specified | Raspberry Pi CM5 deployment with Caddy HTTPS and Claude Code | `4pplet`, [PR #7](https://github.com/erebusnz/rigol-mcp/pull/7) |
-| DHO804 | LAN, firmware `00.01.01` | Identification, state, acquisition information, measurements, screen waveform, screenshot. RAW/WORD export of the 1 kHz compensation signal: 1 M points (4 chunks), 10 M points on two channels (40 chunks each, 27 s), and automatic memory depth (781,250 points); exported amplitude and frequency agree with the scope's measurements (3.05 V, 1.000 kHz) | `4pplet` |
-| DS2202A | USB, NI-VISA | Identification and reconnect | [PR #5](https://github.com/erebusnz/rigol-mcp/pull/5) |
-| DHO814 | Ethernet, firmware `00.01.05` | Measurements, cursors, protocol decoding, recording/replay, RAW transfers in the `gloveboxes/rigol-mcp` fork | Dave Glover, [acceptance report](https://github.com/gloveboxes/rigol-mcp/blob/ffce0bc501ddffcf2f99132c0fb19ebf68bd9dc4/docs/reports/dho814_advanced_mcp_acceptance_report.json), [article](https://techcommunity.microsoft.com/blog/educatordeveloperblog/connecting-github-copilot-to-my-oscilloscope/4555545) |
+Find the functions tested on each scope, the original reports, and the contributors in the [hardware testing table](hardware-testing.md#test-status-by-model).
 
 ## Adding a model
 
