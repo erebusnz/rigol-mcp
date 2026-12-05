@@ -2,6 +2,8 @@
 
 `rigol-mcp` is an unofficial, community-maintained Model Context Protocol (MCP) server for RIGOL oscilloscopes. The server is open source under the [MIT License](https://github.com/erebusnz/rigol-mcp/blob/main/LICENSE).
 
+*This community project is independent of RIGOL and carries no endorsement from the company.*
+
 Use Claude, Codex, Cursor, or another MCP client to configure the scope, take measurements, inspect the displayed waveform, and save a triggered acquisition for offline analysis.
 
 ## Choose how to connect
