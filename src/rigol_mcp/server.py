@@ -9,6 +9,7 @@ import os
 import ssl
 from contextlib import asynccontextmanager
 from datetime import datetime
+from importlib.metadata import version
 from pathlib import Path
 from threading import Event
 from time import perf_counter
@@ -76,6 +77,7 @@ async def _instrument_lifespan(_server):
 
 server = Server(
     "rigol-mcp",
+    version=version("rigol-mcp"),
     lifespan=_instrument_lifespan,
     instructions=(
         "Rigol oscilloscope control over SCPI.\n"

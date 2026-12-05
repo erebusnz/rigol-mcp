@@ -1,11 +1,14 @@
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling>=1.27"]
 build-backend = "hatchling.build"
 
 [project]
 name = "rigol-mcp"
 version = "0.1.0"
-description = "MCP server for Rigol DS1000Z oscilloscope over LAN"
+description = "MCP server for controlling Rigol oscilloscopes over USB or Ethernet"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.11"
 dependencies = [
     "anyio>=4.5",           # shield worker shutdown from MCP request cancellation
@@ -33,6 +36,12 @@ test = [
     "pytest-asyncio>=0.23",
     "trustme>=1.2",          # temporary certificate authorities for HTTPS integration tests
 ]
+
+[project.urls]
+Documentation = "https://github.com/erebusnz/rigol-mcp#readme"
+Source = "https://github.com/erebusnz/rigol-mcp"
+Issues = "https://github.com/erebusnz/rigol-mcp/issues"
+Releases = "https://github.com/erebusnz/rigol-mcp/releases"
 
 [project.scripts]
 rigol-mcp = "rigol_mcp.server:main"

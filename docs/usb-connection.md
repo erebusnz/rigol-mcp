@@ -4,7 +4,7 @@ Connect the scope's USB **Device** port to the computer running rigol-mcp with a
 
 ## Configure the server
 
-Create or edit `.env` beside `pyproject.toml` in the checkout.
+Add this setting to the file passed to `uvx --env-file`, or to `.env` beside `pyproject.toml` in a checkout.
 
 ```dotenv
 RIGOL_USB=1
@@ -45,7 +45,7 @@ The project installs PyUSB and, on supported Python versions, a bundled libusb b
 
 ## Verify the connection
 
-Run the [connection example](../examples/check_connection.py) from the checkout before starting the MCP client.
+From an MCP client, call `idn` to check the instrument identity and USB connection. From a checkout, you can also run the [connection example](../examples/check_connection.py).
 
 ```sh
 uv run python examples/check_connection.py

@@ -6,7 +6,7 @@ The rigol-mcp server opens a raw SCPI socket on TCP port `5555` at the scope's a
 
 1. Connect the scope's Ethernet port to a network the server computer can reach.
 2. Open the scope's LAN settings. On a DS1000Z, use **Utility → IO Setting → LAN**. Read the assigned IP address or configure a static address for your network.
-3. In the rigol-mcp checkout, create or edit `.env` beside `pyproject.toml`. Replace the documentation address below with the IP shown on the instrument.
+3. Add these settings to the file passed to `uvx --env-file`, or to `.env` beside `pyproject.toml` in a checkout. Replace the documentation address below with the IP shown on the instrument.
 
 ```dotenv
 RIGOL_USB=0
@@ -17,7 +17,7 @@ LAN is the default when `RIGOL_USB` is unset. Setting it to `0` explicitly also 
 
 ## Verify the connection
 
-From the checkout, run the [connection example](../examples/check_connection.py) before opening an MCP client.
+From an MCP client, call `idn` to check the instrument identity and LAN connection. From a checkout, you can also run the [connection example](../examples/check_connection.py).
 
 ```sh
 uv run python examples/check_connection.py
