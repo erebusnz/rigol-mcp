@@ -9,22 +9,13 @@ support. HTTP is the default for this mode, with optional HTTPS.
 For a dedicated scope server, we recommend a **Raspberry Pi with at least 1 GB
 of RAM**. Connect the scope to the Pi over USB or LAN, install the server and its
 Python/VISA dependencies on the Pi, and leave it running while clients connect
-from other computers. For USB, follow the [Linux USB setup](../README.md#linux--macos-usb).
-
-HTTPS has been confirmed working on a Raspberry Pi 3 with the scope connected over USB.
+from other computers. [Linux USB setup](usb-connection.md#linux)
 
 ## Start a local server
 
-Follow the [installation](../README.md#installation) instructions on the computer
-connected to the scope. For USB, set this in the repository's `.env`:
-
-```dotenv
-RIGOL_USB=1
-```
-
-For a LAN-connected scope, use `RIGOL_USB=0` and
-`RIGOL_IP=192.168.1.123`, replacing the IP with the scope's address.
-See [scope connection settings](../README.md#configuration) for other options.
+Install rigol-mcp on the computer connected to the scope. Configure and verify
+its USB or Ethernet connection before starting the HTTP service.
+[Installation](../README.md#installation) · [Server to scope](../README.md#server-to-scope)
 
 From the repository directory, run:
 
@@ -59,10 +50,10 @@ authentication configuration.
 
 ## Remote access and authentication
 
-Generate a token once:
+Generate a token with a password manager or with OpenSSL.
 
 ```sh
-uv run python -c "import secrets; print(secrets.token_hex(32))"
+openssl rand -hex 32
 ```
 
 Keep the scope connection settings and add these to the server's `.env`,
@@ -155,9 +146,10 @@ hostname, and port for your chosen setup:
 | Native HTTPS | `https://scope-server.example:8000/mcp` |
 | HTTPS proxy on port 443 | `https://scope-server.example/mcp` |
 
-The hostname above is a placeholder. The examples below use authenticated remote
-HTTP; change the URL for your setup and use the server's token. Omit the
-authorization header if no token is configured.
+The examples below use an authenticated HTTPS server. Replace the example hostname
+and make the server's token available as `RIGOL_MCP_TOKEN` in the environment
+of the client. For the default local HTTP service, use `http://127.0.0.1:8000/mcp`
+and omit the token setting or `headers` object.
 
 ### Codex
 
@@ -165,8 +157,8 @@ In `~/.codex/config.toml` (on Windows, `%USERPROFILE%\.codex\config.toml`):
 
 ```toml
 [mcp_servers.rigol]
-url = "http://scope-server.example:8000/mcp"
-http_headers = { Authorization = "Bearer REPLACE_WITH_YOUR_GENERATED_TOKEN" }
+url = "https://scope-server.example:8000/mcp"
+bearer_token_env_var = "RIGOL_MCP_TOKEN"
 ```
 
 Remove the old command/arguments for this server and reconnect the client.
@@ -181,9 +173,9 @@ In the project's `.mcp.json`, preserving any other server entries:
   "mcpServers": {
     "rigol": {
       "type": "http",
-      "url": "http://scope-server.example:8000/mcp",
+      "url": "https://scope-server.example:8000/mcp",
       "headers": {
-        "Authorization": "Bearer REPLACE_WITH_YOUR_GENERATED_TOKEN"
+        "Authorization": "Bearer ${RIGOL_MCP_TOKEN}"
       }
     }
   }
@@ -194,8 +186,26 @@ Reconnect using `/mcp`. See the
 [Claude Code MCP guide](https://code.claude.com/docs/en/mcp) for configuration
 scopes and project approvals. Keep client files containing tokens out of Git.
 
-For other clients, select Streamable HTTP and supply the same URL and
-authorization header. The server uses a static bearer token, not OAuth.
+### Cursor
+
+In the project's `.cursor/mcp.json` or your user-level `~/.cursor/mcp.json`,
+add the following entry. [Cursor MCP guide](https://cursor.com/guides/coding-agent-mcp)
+
+```json
+{
+  "mcpServers": {
+    "rigol": {
+      "url": "https://scope-server.example:8000/mcp",
+      "headers": {
+        "Authorization": "Bearer ${env:RIGOL_MCP_TOKEN}"
+      }
+    }
+  }
+}
+```
+
+For Claude Desktop with a scope attached to your computer, use its local
+command-based configuration. [MCP client setup](../README.md#mcp-client-setup)
 
 ## Verify and operate
 
