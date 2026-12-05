@@ -17,11 +17,12 @@ Create the matching `pypi` environment in the GitHub repository settings and all
 ## Publish a version
 
 1. Set the version in `pyproject.toml`, refresh `uv.lock` with `uv lock`, and update the pinned installation examples. Write the GitHub Release notes in `docs/releases/<version>.md`.
-2. Merge the preparation PR after CI and the release build pass. From the intended commit on `main`, use these commands to tag and publish `0.1.0`.
+2. Merge the preparation PR after CI and the release build pass. From the intended commit on `main`, tag and publish the version declared in `pyproject.toml`.
 
    ```sh
-   git tag -a v0.1.0 -m "rigol-mcp 0.1.0"
-   git push origin v0.1.0
+   release_version=$(uv version --short)
+   git tag -a "v$release_version" -m "rigol-mcp $release_version"
+   git push origin "refs/tags/v$release_version"
    ```
 
 3. The [release workflow](../.github/workflows/release.yml) checks the tag, runs the offline suite, builds the wheel and source archive, and exercises the installed MCP server. It publishes those files to PyPI and attaches the same files to the GitHub Release. To retry a failed publishing job, choose **Re-run failed jobs** on that run to reuse its artifacts.

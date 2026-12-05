@@ -37,7 +37,7 @@ Install [uv](https://docs.astral.sh/uv/getting-started/installation/) on the com
 Save your USB or LAN settings in a file such as `rigol.env` on the server computer. For one USB scope, the file needs just `RIGOL_USB=1`. Use the file's absolute path when launching the pinned package with `uvx`.
 
 ```sh
-uvx --python 3.13 --env-file "/absolute/path/to/rigol.env" rigol-mcp@0.1.0 --transport stdio
+uvx --python 3.13 --env-file "/absolute/path/to/rigol.env" rigol-mcp@0.1.1 --transport stdio
 ```
 
 For a local MCP client, put this command in the client configuration below so the client starts the server itself. If you supply the connection settings in the process environment, you can omit `--env-file` and its path.
@@ -78,7 +78,7 @@ Both clients accept the following JSON. Merge the `rigol` entry into `mcpServers
   "mcpServers": {
     "rigol": {
       "command": "uvx",
-      "args": ["--python", "3.13", "--env-file", "/absolute/path/to/rigol.env", "rigol-mcp@0.1.0", "--transport", "stdio"]
+      "args": ["--python", "3.13", "--env-file", "/absolute/path/to/rigol.env", "rigol-mcp@0.1.1", "--transport", "stdio"]
     }
   }
 }
@@ -91,7 +91,7 @@ Restart Claude Desktop after saving. In Cursor, open MCP settings and check that
 Run this in the project where you want to use the scope, then check the server with `/mcp`. [Claude Code MCP guide](https://code.claude.com/docs/en/mcp)
 
 ```sh
-claude mcp add --transport stdio rigol -- uvx --python 3.13 --env-file "/absolute/path/to/rigol.env" rigol-mcp@0.1.0 --transport stdio
+claude mcp add --transport stdio rigol -- uvx --python 3.13 --env-file "/absolute/path/to/rigol.env" rigol-mcp@0.1.1 --transport stdio
 ```
 
 ### Codex
@@ -101,7 +101,7 @@ Add this table to `~/.codex/config.toml`. You can check the entry with `codex mc
 ```toml
 [mcp_servers.rigol]
 command = "uvx"
-args = ["--python", "3.13", "--env-file", "/absolute/path/to/rigol.env", "rigol-mcp@0.1.0", "--transport", "stdio"]
+args = ["--python", "3.13", "--env-file", "/absolute/path/to/rigol.env", "rigol-mcp@0.1.1", "--transport", "stdio"]
 ```
 
 From your client, ask **“Use `idn` to identify the scope, then show me which channels are enabled.”**
