@@ -471,6 +471,31 @@ def test_read_block_via_bytecount():
     assert sc._read_block_via_bytecount(s) == payload
 
 
+@pytest.mark.parametrize("packet_size", [64, 512])
+@pytest.mark.parametrize("extra_digit", [False, True], ids=["aligned", "one-byte-over"])
+def test_get_waveform_handles_usb_packet_boundaries(monkeypatch, packet_size, extra_digit):
+    class PacketScope(FakeScope):
+        def read_bytes(self, count):
+            if (12 + count) % packet_size == 0:
+                raise TimeoutError("No short packet at the end of the USBTMC read")
+            return super().read_bytes(count)
+
+    monkeypatch.setenv("RIGOL_USB", "1")
+    monkeypatch.setattr(sc, "_usb_backend_hint", "@py")
+    samples = [1] * ((packet_size - 12) // 2)
+    if extra_digit:
+        samples[-1] = 10
+    csv = ",".join(map(str, samples)).encode("ascii")
+    scope = PacketScope(responses={
+        ":CHAN1:DISP?": "1", ":WAV:PRE?": f"2,0,{len(samples)},1,1e-6,0,0,1,0,0",
+        ":CHAN1:SCAL?": "1", ":CHAN1:OFFS?": "0",
+    }, read_buffer=make_block(csv) + make_block(b"next"))
+
+    assert sc.get_waveform(scope, "CHAN1")["voltages_v"] == samples
+    assert sc._read_definite_block(scope) == b"next"
+    assert scope.written.count(":WAV:DATA?") == 1
+
+
 def test_read_block_via_message_returns_payload_and_restores_termination():
     payload = bytes(range(256))  # contains 0x0A, would break termchar-based reads
     seen = {}

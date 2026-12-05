@@ -1184,9 +1184,16 @@ def _read_block_via_bytecount(scope: pyvisa.resources.Resource, *, expected_leng
         # Reject a corrupt length before requesting an unbounded read. The caller
         # must invalidate this connection: the payload is deliberately unread.
         raise ValueError(f"Unexpected payload length: expected {expected_length}, header declared {data_length}")
-    raw = scope.read_bytes(data_length + 1)  # +1 for the trailing newline
-    if len(raw) != data_length + 1:
-        raise ValueError(f"Truncated block: expected {data_length + 1} bytes, received {len(raw)}")
+    count = data_length + 1  # Include the trailing newline.
+    # With a 12-byte USBTMC header, a full final packet can leave pyvisa-py
+    # waiting for a short packet. Bulk packet sizes are multiples of 8, so
+    # read the newline separately when the request could hit that boundary.
+    if usb_in_use() and (12 + count) % 8 == 0:
+        raw = scope.read_bytes(data_length) + scope.read_bytes(1)
+    else:
+        raw = scope.read_bytes(count)
+    if len(raw) != count:
+        raise ValueError(f"Truncated block: expected {count} bytes, received {len(raw)}")
     if raw[-1:] != b'\n':
         raise ValueError(f"Expected \\n after definite-length block, got {raw[-1:]!r}")
     return raw[:-1]
