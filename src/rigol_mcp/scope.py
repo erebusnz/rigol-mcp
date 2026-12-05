@@ -624,16 +624,14 @@ def send_raw(scope: pyvisa.resources.Resource, command: str) -> str:
     return ""
 
 
-def _acquisition_command(scope, command: str, expected: set[str] | None) -> str:
+def write_acquisition_command(scope, command: str) -> None:
     scope.write(command)
     if err := check_scpi_error(scope):
         raise RuntimeError(f"SCPI error after {command}: {err}")
-    if expected is None:
-        # SINGLE may complete before we ever observe RUN, or wait indefinitely for
-        # a trigger. Neither a status transition nor STOP is a valid wait condition.
-        # Sample after a short settling window; do not use a blocking *OPC? here.
-        time.sleep(_READBACK_TIMEOUT)
-        return scope.query(":TRIGger:STATus?").strip()
+
+
+def _acquisition_command(scope, command: str, expected: set[str]) -> str:
+    write_acquisition_command(scope, command)
     deadline = time.monotonic() + _READBACK_TIMEOUT
     while True:
         status = scope.query(":TRIGger:STATus?").strip()
@@ -660,9 +658,15 @@ def stop(scope: pyvisa.resources.Resource) -> str:
 
 
 @checked_lan_operation
-def single(scope: pyvisa.resources.Resource) -> str:
+def arm_single(scope: pyvisa.resources.Resource) -> str:
     """Arm one acquisition; return a settled status snapshot without waiting for a trigger."""
-    return _acquisition_command(scope, ":SINGle", None)
+    write_acquisition_command(scope, ":SINGle")
+    # The shot may already be complete or wait indefinitely for an edge.
+    time.sleep(_READBACK_TIMEOUT)
+    return scope.query(":TRIGger:STATus?").strip()
+
+
+single = arm_single
 
 
 @checked_lan_operation
@@ -870,19 +874,23 @@ def get_scope_state(scope: pyvisa.resources.Resource) -> dict:
             "probe":      scope.query(f":{ch}:PROB?").strip(),
         }
 
-    trig_mode = scope.query(":TRIGger:MODE?").strip()
-    state["trigger"] = {
-        "mode":   trig_mode,
-        "status": scope.query(":TRIGger:STATus?").strip(),
-    }
-    if trig_mode.upper() in ("EDGE", "EDGMODE"):
-        state["trigger"].update({
+    state["trigger"] = get_trigger_settings(scope, include_status=True)
+    return state
+
+
+@checked_lan_operation
+def get_trigger_settings(scope, *, include_status: bool = False) -> dict:
+    """Read the active trigger mode and its edge settings when applicable."""
+    trigger = {"mode": scope.query(":TRIGger:MODE?").strip()}
+    if include_status:
+        trigger["status"] = scope.query(":TRIGger:STATus?").strip()
+    if trigger["mode"].upper() in ("EDGE", "EDGMODE"):
+        trigger.update({
             "source":  scope.query(":TRIGger:EDGE:SOURce?").strip(),
             "slope":   scope.query(":TRIGger:EDGE:SLOPe?").strip(),
             "level_v": scope.query(":TRIGger:EDGE:LEVel?").strip(),
         })
-
-    return state
+    return trigger
 
 
 @checked_lan_operation
@@ -1001,8 +1009,13 @@ def set_trigger(
             invalidate_scope()
 
 
+def require_channel_enabled(scope, channel: str) -> None:
+    if scope.query(f":{channel}:DISP?").strip().upper() not in ("1", "ON"):
+        raise ValueError(f"{channel} must be enabled to acquire its waveform")
+
+
 @checked_lan_operation
-def get_waveform(scope: pyvisa.resources.Resource, channel: str) -> dict:
+def get_waveform(scope: pyvisa.resources.Resource, channel: str, *, require_enabled: bool = False) -> dict:
     """Download waveform data for a channel (screen buffer, NORM mode).
 
     Returns time/voltage arrays plus summary statistics.
@@ -1011,7 +1024,9 @@ def get_waveform(scope: pyvisa.resources.Resource, channel: str) -> dict:
     ch = validate_analog_channel(scope, channel)
     driver = get_driver(scope)
     warnings = []
-    if note := ensure_channel_displayed(scope, ch):
+    if require_enabled:
+        require_channel_enabled(scope, ch)
+    elif note := ensure_channel_displayed(scope, ch):
         warnings.append(note)
     scope.write(f":WAV:SOUR {ch}")
     scope.write(":WAV:MODE NORM")

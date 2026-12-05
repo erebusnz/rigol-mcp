@@ -29,6 +29,7 @@ async def test_installed_package():
                 assert hello.serverInfo.name == "rigol-mcp"
                 assert hello.serverInfo.version == version("rigol-mcp")
                 tools = {tool.name: tool for tool in (await client.list_tools()).tools}
+                assert {"single", "arm_single", "arm_and_get_waveforms"} <= tools.keys()
                 assert tools["get_waveform"].inputSchema["properties"]["return_points"]["type"] == "boolean"
 
 

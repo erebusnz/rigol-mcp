@@ -10,6 +10,7 @@ from mcp.shared.memory import create_connected_server_and_client_session
 
 from rigol_mcp import scope as sc
 from rigol_mcp import server as srv
+from rigol_mcp import acquisition_settings as acq
 from tests.conftest import FakeResourceManager
 from tests.test_model_capabilities import RecordingScope
 
@@ -161,6 +162,32 @@ async def test_mcp_reports_extended_channels_without_implying_dialect_support(us
             assert rejected.isError and "CHAN7 is not available on MHO5106" in rejected.content[0].text
             assert scope.queries == before and scope.written == ["*CLS"]
         assert not (await client.call_tool("disconnect", {})).isError
+
+
+async def test_single_shot_mcp_tools(usb_connections, monkeypatch):
+    scope = state_scope("DHO802", ("CHAN1", "CHAN2"))
+    scope.responses.update({
+        ":SYSTem:ERRor?": "0", ":CHAN1:DISP?": "1", ":TRIGger:STATus?": "WAIT",
+        ":WAV:PRE?": "2,0,3,1,1e-6,0,0,1,0,0", ":WAV:DATA?": "1,2,3\n",
+    })
+    usb_connections.append(scope)
+    monkeypatch.setattr(sc, "_READBACK_TIMEOUT", 0)
+    monkeypatch.setattr(acq, "_STATUS_SETTLE", 0)
+    async with create_connected_server_and_client_session(srv.server) as client:
+        names = {tool.name for tool in (await client.list_tools()).tools}
+        assert {"arm_single", "single", "arm_and_get_waveforms"} <= names
+        for arm in ("arm_single", "single"):
+            reply = await client.call_tool(arm, {})
+            assert not reply.isError and reply.content[0].text == "trigger status: WAIT"
+
+        scope.responses[":TRIGger:STATus?"] = "STOP"
+        shot = await client.call_tool("arm_and_get_waveforms", {"channels": ["CHAN1"]})
+        waveform = await client.call_tool("get_waveform", {"channel": "CHAN1"})
+        assert not shot.isError and not waveform.isError
+        assert len(shot.content) == 1 and shot.content[0].type == "text"
+        header = "Acquisition stopped | TD status not observed\nTrigger setup: EDGE on CHAN2, rising, level 0.5 V"
+        assert shot.content[0].text == header + "\n\n" + waveform.content[0].text
+        assert scope.written.count(":SINGle") == 3
 
 
 @pytest.mark.parametrize("options,returns_points", [

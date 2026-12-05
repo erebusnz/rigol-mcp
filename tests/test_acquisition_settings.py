@@ -7,7 +7,7 @@ import pytest
 
 import rigol_mcp.acquisition_settings as acq
 import rigol_mcp.server as srv
-from tests.conftest import FakeScope
+from tests.conftest import FakeScope, make_block
 
 DHO = "RIGOL TECHNOLOGIES,DHO804,DHO8A000000000,00.01.01"
 MHO = "RIGOL TECHNOLOGIES,MHO954,MHO9A000000000,00.01.00"
@@ -384,6 +384,7 @@ def test_wait_timeout_is_checked(timeout):
     lambda s: acq.set_trigger_options(s, sweep="AUTO"),
     lambda s: acq.set_acquisition(s, memory_depth="10k"),
     lambda s: acq.wait_for_trigger(s),
+    lambda s: acq.arm_and_get_waveforms(s, ["CHAN1"]),
 ])
 def test_unsupported_capability_is_refused_before_io(call, monkeypatch):
     scope = SettingsScope()
@@ -415,3 +416,153 @@ async def test_tools_through_the_server(monkeypatch):
     assert result["averages"] == "64" and result["memory_depth_points"] == 1e5
     result = json.loads((await srv._dispatch_tool("wait_for_trigger", {"timeout_s": 1}))[0].text)
     assert result["triggered"] is True
+
+
+# --- single-shot waveform capture ---------------------------------------------------
+
+def capture_scope(status, idn=DHO, *, before_arm="WAIT"):
+    after_arm = status if isinstance(status, list) else [status]
+    scope = SettingsScope(status=[before_arm, *after_arm], idn=idn)
+    scope.state.update({":TRIGger:EDGE:SLOPe": "POS", ":TRIGger:EDGE:LEVel": "0.25"})
+    scope.responses.update({
+        ":CHAN1:DISP?": "1", ":CHAN2:DISP?": "ON", ":CHAN3:DISP?": "OFF",
+        ":WAV:PRE?": "2,0,4,1,1e-6,0,0,1,0,0", ":WAV:DATA?": "1,2,3,2",
+        ":CHAN1:SCAL?": "1", ":CHAN1:OFFS?": "0", ":CHAN2:SCAL?": "1", ":CHAN2:OFFS?": "0",
+    })
+    return scope
+
+
+@pytest.mark.parametrize("idn", [DS, MHO, MHO98])
+def test_capture_uses_the_model_waveform_reader(idn):
+    scope = capture_scope("STOP", idn)
+    if idn == DS:
+        scope.load(make_block(b"1,2,3,2"))
+    result = acq.arm_and_get_waveforms(scope, ["CHAN1"])
+    assert "=== Waveform: CHAN1 ===" in result and "Vpp=2 V" in result
+
+
+@pytest.mark.parametrize("statuses,header", [
+    (["WAIT", "TD", "STOP"], "trigger observed (TD → STOP)"),
+    (["STOP"], "TD status not observed"),
+    (["WAIT", "STOP"], "TD status not observed"),
+])
+def test_capture_returns_stopped_waveforms_in_order(statuses, header):
+    scope = capture_scope(statuses)
+    result = acq.arm_and_get_waveforms(scope, ["CHAN2", "CHAN1"],
+                                       trigger={"source": "CHAN1", "slope": "NEG", "level": 0.5})
+    assert result.startswith(f"Acquisition stopped | {header}\nTrigger setup: EDGE on CHAN1, falling, level 0.5 V\n\n")
+    assert result.count("Trigger setup:") == 1
+    assert result.index("=== Waveform: CHAN2 ===") < result.index("=== Waveform: CHAN1 ===")
+    assert scope.written[:5] == [":TRIGger:MODE EDGE", ":TRIGger:EDGE:SOURce CHAN1",
+                                 ":TRIGger:EDGE:SLOPe NEG", ":TRIGger:EDGE:LEVel 0.5", ":SINGle"]
+    assert all(command.startswith(":WAV:") for command in scope.written[5:])
+    assert scope.status == ["STOP"] and scope.timeout == 30_000
+
+
+@pytest.mark.parametrize("before_arm,statuses,timeout,expected", [
+    ("WAIT", ["WAIT"], 1, "last status WAIT (armed)"),
+    ("STOP", ["TD", "RUN"], 1, "last status RUN | trigger observed, STOP unconfirmed"),
+    ("STOP", ["STOP", "WAIT"], 0.1, "last status WAIT (armed)"),
+    ("TD", ["TD"], 1, "last status TD (also reported before arming)"),
+])
+def test_capture_timeout_returns_status_only(before_arm, statuses, timeout, expected):
+    scope = capture_scope(statuses, before_arm=before_arm)
+    result = acq.arm_and_get_waveforms(scope, ["CHAN1"], timeout_s=timeout)
+    assert result == f"Timed out after {timeout:g} s | {expected}\nTrigger setup: EDGE on CHAN1, rising, level 0.25 V"
+    assert scope.written == [":SINGle"] and scope.timeout == 30_000
+
+
+@pytest.mark.parametrize("before_arm,statuses,evidence", [
+    ("STOP", ["TD", "STOP"], "trigger observed (TD → STOP)"),
+    ("STOP", ["STOP", "WAIT", "STOP"], "TD status not observed"),
+    ("TD", ["TD", "STOP"], "TD status not observed"),
+    ("TD", ["WAIT", "TD", "STOP"], "trigger observed (TD → STOP)"),
+])
+def test_fast_capture_distinguishes_post_arm_status(before_arm, statuses, evidence, no_sleep):
+    scope = capture_scope(statuses, before_arm=before_arm)
+    result = acq.arm_and_get_waveforms(scope, ["CHAN1"], timeout_s=0.2)
+    assert result.splitlines()[0] == f"Acquisition stopped | {evidence}"
+    assert no_sleep[0] == pytest.approx((len(statuses) - 1) * acq._READBACK_INTERVAL)
+    assert scope.written.count(":SINGle") == 1
+
+
+def test_prior_stop_needs_time_to_settle_before_waveform_readout(no_sleep):
+    scope = capture_scope("STOP", before_arm="STOP")
+    result = acq.arm_and_get_waveforms(scope, ["CHAN1"], timeout_s=0.1)
+    assert result.startswith("Timed out after 0.1 s | last status STOP (also reported before arming)\n")
+    assert scope.written == [":SINGle"]
+
+    scope = capture_scope("STOP", before_arm="STOP")
+    started = no_sleep[0]
+    result = acq.arm_and_get_waveforms(scope, ["CHAN1"])
+    assert result.startswith("Acquisition stopped | TD status not observed\n")
+    assert no_sleep[0] - started >= acq._STATUS_SETTLE
+
+
+def test_deadline_spent_arming_does_not_use_the_pre_arm_status(no_sleep):
+    scope = capture_scope("TD", before_arm="STOP")
+    write = scope.write
+
+    def slow_arm(command):
+        write(command)
+        if command == ":SINGle":
+            no_sleep[0] += 0.1
+
+    scope.write = slow_arm
+    result = acq.arm_and_get_waveforms(scope, ["CHAN1"], timeout_s=0.1)
+    assert result.startswith("Timed out after 0.1 s | last status unknown\n")
+    assert scope.queries.count(":TRIGger:STATus?") == 1
+    assert scope.written == [":SINGle"] and scope.timeout == 30_000
+
+
+def test_capture_reports_effective_trigger_level_before_arming():
+    scope = capture_scope("STOP")
+    query = scope.query
+
+    def readback(command):
+        if command == ":TRIGger:EDGE:LEVel?":
+            assert ":SINGle" not in scope.written
+            return "4.800000E-01"
+        return query(command)
+
+    scope.query = readback
+    result = acq.arm_and_get_waveforms(scope, ["CHAN1"], trigger={"source": "CHAN2", "level": 0.5})
+    assert "Trigger setup: EDGE on CHAN2, rising, level 0.48 V" in result
+
+
+def test_non_edge_capture_reports_the_current_mode():
+    scope = capture_scope("STOP")
+    scope.state[":TRIGger:MODE"] = "PULS"
+    result = acq.arm_and_get_waveforms(scope, ["CHAN1"])
+    assert "Trigger setup: PULS\n\n=== Waveform: CHAN1 ===" in result
+    assert not any(":TRIGger:EDGE:" in cmd for cmd in scope.queries + scope.written)
+
+
+@pytest.mark.parametrize("args", [
+    {"channels": []}, {"channels": ["CHAN1", "CHAN1"]}, {"channels": ["CHAN1", "CHAN5"]},
+    {"channels": ["CHAN1", "CHAN3"], "trigger": {"slope": "NEG"}},
+    {"trigger": {}}, {"trigger": {"source": "CHAN5"}}, {"trigger": {"slope": "BAD"}},
+    {"trigger": {"level": float("nan")}}, {"timeout_s": 0}, {"timeout_s": 121},
+])
+def test_capture_rejects_bad_settings_before_writes(args):
+    scope = capture_scope("WAIT")
+    with pytest.raises(ValueError):
+        acq.arm_and_get_waveforms(scope, **({"channels": ["CHAN1"]} | args))
+    assert scope.written == []
+
+
+def test_capture_channel_hidden_after_arming_is_never_enabled():
+    scope = capture_scope("STOP")
+    values = iter(["1", "0"])
+    scope.responses[":CHAN1:DISP?"] = lambda: next(values)
+    with pytest.raises(ValueError, match="CHAN1 must be enabled"):
+        acq.arm_and_get_waveforms(scope, ["CHAN1"])
+    assert scope.written == [":SINGle"]
+
+
+def test_capture_rejects_readout_if_acquisition_resumed():
+    scope = capture_scope(["STOP", "RUN"])
+    with pytest.raises(RuntimeError, match="scope resumed"):
+        acq.arm_and_get_waveforms(scope, ["CHAN1", "CHAN2"])
+    assert ":WAV:SOUR CHAN2" not in scope.written
+    assert scope.written.count(":SINGle") == 1

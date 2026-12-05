@@ -31,7 +31,9 @@ from mcp.server.stdio import stdio_server
 
 from rigol_mcp.waveform_analysis import describe_waveform as _describe_waveform
 from rigol_mcp.memory_export import get_acquisition_info, export_acquisition
-from rigol_mcp.acquisition_settings import set_acquisition, set_trigger_options, wait_for_trigger
+from rigol_mcp.acquisition_settings import (
+    arm_and_get_waveforms, set_acquisition, set_trigger_options, wait_for_trigger,
+)
 from rigol_mcp.models import ANALOG_CHANNELS
 from rigol_mcp.worker import InstrumentWorker
 from rigol_mcp.scope import (
@@ -39,7 +41,7 @@ from rigol_mcp.scope import (
     screenshot_png,
     get_cursor_mode, set_cursor_mode, set_cursor_positions, get_cursor_values,
     send_raw, check_scpi_error,
-    run, stop, single, autoscale,
+    run, stop, arm_single, single, autoscale,
     idn, connection_info,
     measure, measure_between, MEASURE_ITEMS, MEASURE_ITEMS_TWO_SOURCE,
     get_scope_state, set_channel, set_timebase, set_trigger, get_waveform,
@@ -293,7 +295,7 @@ async def list_tools() -> list[types.Tool]:
             description=(
                 "Set trigger sweep, holdoff, or coupling on supported scopes. "
                 "sweep: AUTO (keeps acquiring without a trigger) or NORM (acquires only on a trigger); "
-                "arm a single capture with the single tool instead. "
+                "arm a single capture with arm_single. "
                 "holdoff_s: time after a trigger before the next one is accepted, in seconds. "
                 "coupling: AC, DC, LFR (low-frequency reject) or HFR (high-frequency reject). "
                 "Coupling requires an analog-channel edge trigger; holdoff is unavailable for some trigger types. "
@@ -540,15 +542,47 @@ async def list_tools() -> list[types.Tool]:
             inputSchema={"type": "object", "properties": {}, "required": []},
         ),
         types.Tool(
-            name="single",
+            name="arm_single",
             description=(
-                "Arm the scope for a single acquisition; stops automatically after one trigger event. "
-                "Returns a trigger-status snapshot after a one-second settling interval. "
-                "Note: acquisition does not complete until a trigger occurs — "
-                "call stop or check trigger status before reading measurements. "
-                "Do not call concurrently with any other rigol tool."
+                "Arm one acquisition and return a settled trigger-status snapshot without waiting "
+                "for the event. Use this before generating a stimulus yourself."
             ),
             inputSchema={"type": "object", "properties": {}, "required": []},
+        ),
+        types.Tool(
+            name="single",
+            description="Compatibility alias for arm_single. Arm once and return a trigger-status snapshot.",
+            inputSchema={"type": "object", "properties": {}, "required": []},
+        ),
+        types.Tool(
+            name="arm_and_get_waveforms",
+            description=(
+                "Arm one new acquisition, wait for STOP, then return get_waveform text analysis for "
+                "each requested enabled channel in order. Reports the trigger setup read back before arming. "
+                "The scope stays stopped for inspection. "
+                "Use get_waveform to inspect an existing shot. STOP without an observed TD returns "
+                "the displayed traces labelled 'TD status not observed'. Timeout returns the last observed "
+                "scope state and trigger setup."
+            ),
+            inputSchema={
+                "type": "object", "additionalProperties": False, "required": ["channels"],
+                "properties": {
+                    "channels": {"type": "array", "minItems": 1, "maxItems": len(ANALOG_CHANNELS),
+                                 "uniqueItems": True, "items": {"type": "string", "enum": list(ANALOG_CHANNELS)}},
+                    "trigger": {
+                        "type": "object", "minProperties": 1, "additionalProperties": False,
+                        "description": "Optional edge settings to apply before arming. Explicit settings "
+                                       "persist. Omit to use the current trigger.",
+                        "properties": {
+                            "source": {"type": "string", "enum": [*ANALOG_CHANNELS, "EXT"]},
+                            "slope": {"type": "string", "enum": ["POS", "NEG", "RFAL"]},
+                            "level": {"type": "number", "description": "Edge trigger level in volts"},
+                        },
+                    },
+                    "timeout_s": {"type": "number", "exclusiveMinimum": 0, "maximum": 120, "default": 5,
+                                  "description": "Seconds from arming to observing STOP"},
+                },
+            },
         ),
         types.Tool(
             name="autoscale",
@@ -572,9 +606,8 @@ async def call_tool(name: str, arguments: dict) -> list[types.ContentBlock]:
     await asyncio.sleep(0)
     if _worker is None or _worker_users == 0:
         raise RuntimeError("Instrument worker is not running")
-    # Running configuration jobs finish their cleanup; the read-only trigger wait
-    # can stop between queries when the requesting client cancels.
-    cancel_event = Event() if name == "wait_for_trigger" else None
+    # Trigger waits can release the worker between instrument queries on cancellation.
+    cancel_event = Event() if name in ("wait_for_trigger", "arm_and_get_waveforms") else None
     if cancel_event is None:
         future = _worker.submit(_dispatch_tool, name, arguments)
     else:
@@ -724,6 +757,11 @@ async def _dispatch_tool(name: str, arguments: dict, *, cancel_event=None) -> li
                              cancel_event=cancel_event, _retry=False)
         return [types.TextContent(type="text", text=json.dumps(result, indent=2))]
 
+    if name == "arm_and_get_waveforms":
+        text = await _call(arm_and_get_waveforms, arguments["channels"], trigger=arguments.get("trigger"),
+                           timeout_s=arguments.get("timeout_s", 5.0), cancel_event=cancel_event, _retry=False)
+        return [types.TextContent(type="text", text=text)]
+
     if name == "measure":
         value = await _call(measure, arguments["channel"], arguments["item"])
         return [types.TextContent(
@@ -775,9 +813,9 @@ async def _dispatch_tool(name: str, arguments: dict, *, cancel_event=None) -> li
         err = await _call(check_scpi_error)
         return [types.TextContent(type="text", text=err or "No error")]
 
-    if name in ("run", "stop", "single"):
-        fn = {"run": run, "stop": stop, "single": single}[name]
-        status = await _call(fn)
+    if name in ("run", "stop", "arm_single", "single"):
+        fn = {"run": run, "stop": stop, "arm_single": arm_single, "single": single}[name]
+        status = await _call(fn, _retry=name in ("run", "stop"))
         return [types.TextContent(type="text", text=f"trigger status: {status}")]
 
     if name == "autoscale":

@@ -1,10 +1,16 @@
-"""Trigger options, acquisition settings, and waiting for a running trigger."""
+"""Trigger options, acquisition settings, and single-shot waveform capture."""
 
 import math
 import re
 import time
 
-from rigol_mcp.scope import check_scpi_error, checked_lan_operation, get_driver
+from rigol_mcp.lan import TRIGGER_STATUSES
+from rigol_mcp.models import ANALOG_CHANNELS
+from rigol_mcp.scope import (
+    check_scpi_error, checked_lan_operation, get_driver, get_trigger_settings, get_waveform, require_channel_enabled,
+    set_trigger, validate_analog_channel, write_acquisition_command,
+)
+from rigol_mcp.waveform_analysis import describe_waveform
 
 _SWEEP = {"AUTO": "AUTO", "NORM": "NORM", "NORMAL": "NORM"}
 _COUPLING = {"AC": "AC", "DC": "DC", "LFR": "LFR", "LFREJECT": "LFR", "HFR": "HFR", "HFREJECT": "HFR"}
@@ -245,14 +251,21 @@ def _pause(seconds: float, cancel_event) -> bool:
     return False
 
 
-@checked_lan_operation
-def wait_for_trigger(scope, timeout_s: float = 5.0, *, cancel_event=None) -> dict:
-    """Poll a running scope's trigger status until TD, STOP, timeout, or cancellation."""
-    if isinstance(timeout_s, bool) or not math.isfinite(timeout_s) or not 0 < timeout_s <= _MAX_WAIT_S:
+def _validate_timeout(timeout_s):
+    if (isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float))
+            or not math.isfinite(timeout_s) or not 0 < timeout_s <= _MAX_WAIT_S):
         raise ValueError(f"timeout_s must be above 0 and at most {_MAX_WAIT_S:g} seconds, not {timeout_s!r}")
+
+
+def _wait_for_status(scope, timeout_s, cancel_event, *, status_before_arm: str | None = None):
+    """Observe the running trigger, or arm once and follow its status through STOP."""
     started = time.monotonic()
     deadline = started + timeout_s
+    arm = status_before_arm is not None
+    settled_at = started
     status = None
+    saw_trigger = False
+    outcome = "timeout"
     previous_timeout = scope.timeout
     cancelled = False
     try:
@@ -261,12 +274,17 @@ def wait_for_trigger(scope, timeout_s: float = 5.0, *, cancel_event=None) -> dic
         else:
             query_timeout = min(_WAIT_QUERY_TIMEOUT_MS, max(1, math.ceil(timeout_s * 1000)))
             scope.timeout = min(previous_timeout, query_timeout) if previous_timeout is not None else query_timeout
-            _driver(scope, "supports_trigger_wait", "Waiting for a trigger")
-            remaining = deadline - time.monotonic()
-            if remaining > 0:
-                cancelled = _pause(min(_STATUS_SETTLE, remaining), cancel_event)
-        while not cancelled:
-            remaining = deadline - time.monotonic()
+            if arm:
+                write_acquisition_command(scope, ":SINGle")
+                settled_at = time.monotonic() + _STATUS_SETTLE
+            else:
+                _driver(scope, "supports_trigger_wait", "Waiting for a trigger")
+                remaining = deadline - time.monotonic()
+                if remaining > 0:
+                    cancelled = _pause(min(_STATUS_SETTLE, remaining), cancel_event)
+        while not cancelled and (cancel_event is None or not cancel_event.is_set()):
+            polled_at = time.monotonic()
+            remaining = deadline - polled_at
             if remaining <= 0:
                 break
             query_timeout = min(_WAIT_QUERY_TIMEOUT_MS, max(1, math.ceil(remaining * 1000)))
@@ -274,25 +292,108 @@ def wait_for_trigger(scope, timeout_s: float = 5.0, *, cancel_event=None) -> dic
             observed = scope.query(":TRIGger:STATus?").strip().upper()
             if time.monotonic() >= deadline:
                 break
-            if observed not in ("TD", "STOP", "WAIT", "RUN", "AUTO"):
+            if observed not in TRIGGER_STATUSES:
                 raise RuntimeError(f"Unexpected trigger status: {observed!r}")
             status = observed
-            if status in ("TD", "STOP"):
-                break
+            # A repeated TD can belong to the previous acquisition. A repeated STOP
+            # is enough to read the display once the scope has had time to settle.
+            if status != status_before_arm or (status == "STOP" and polled_at >= settled_at):
+                status_before_arm = None
+                saw_trigger = saw_trigger or status == "TD"
+                if status == "STOP" or (saw_trigger and not arm):
+                    outcome = "observed"
+                    break
             remaining = deadline - time.monotonic()
             if remaining > 0:
                 cancelled = _pause(min(_READBACK_INTERVAL, remaining), cancel_event)
     finally:
         scope.timeout = previous_timeout
 
-    cancelled = cancelled or (cancel_event is not None and cancel_event.is_set())
-    triggered = None if status == "STOP" else status == "TD" and not cancelled
-    result = {"triggered": triggered, "status": status,
-              "waited_s": round(time.monotonic() - started, 2)}
-    if cancelled:
+    if cancelled or (cancel_event is not None and cancel_event.is_set()):
+        outcome = "cancelled"
+    return status, saw_trigger, outcome, round(time.monotonic() - started, 2)
+
+
+@checked_lan_operation
+def wait_for_trigger(scope, timeout_s: float = 5.0, *, cancel_event=None) -> dict:
+    """Poll a running scope's trigger status until TD, STOP, timeout, or cancellation."""
+    _validate_timeout(timeout_s)
+    status, saw_trigger, outcome, waited_s = _wait_for_status(scope, timeout_s, cancel_event)
+    triggered = None if status == "STOP" else saw_trigger and outcome != "cancelled"
+    result = {"triggered": triggered, "status": status, "waited_s": waited_s}
+    if outcome == "cancelled":
         result["cancelled"] = True
     elif status is None:
         result["note"] = "No trigger status was observed before the timeout."
     elif status == "STOP":
         result["note"] = "The scope is stopped; this does not identify whether a single capture completed."
     return result
+
+
+def _set_capture_trigger(scope, trigger: dict) -> list[str]:
+    if not isinstance(trigger, dict) or not trigger or trigger.keys() - {"source", "slope", "level"}:
+        raise ValueError("trigger must specify one or more of source, slope, and level")
+    if "source" in trigger and trigger["source"] not in (*ANALOG_CHANNELS, "EXT"):
+        raise ValueError("trigger source must be an analog channel or EXT")
+    if "slope" in trigger and trigger["slope"] not in ("POS", "NEG", "RFAL"):
+        raise ValueError("trigger slope must be POS, NEG, or RFAL")
+    if "level" in trigger:
+        level = trigger["level"]
+        if isinstance(level, bool) or not isinstance(level, (int, float)) or not math.isfinite(level):
+            raise ValueError("trigger level must be a finite voltage")
+    return set_trigger(scope, **trigger)
+
+
+def _describe_trigger(settings: dict) -> str:
+    text = f"Trigger setup: {settings['mode']}"
+    if "source" in settings:
+        slope = settings["slope"].upper()
+        slope = {"POS": "rising", "NEG": "falling", "RFAL": "either edge"}.get(slope, slope)
+        level = _as_float(settings["level_v"])
+        level_text = f"{level:.9g} V" if math.isfinite(level) else "unavailable"
+        text += f" on {settings['source']}, {slope}, level {level_text}"
+    return text
+
+
+@checked_lan_operation
+def arm_and_get_waveforms(scope, channels: list[str], trigger: dict | None = None,
+                          timeout_s: float = 5.0, *, cancel_event=None) -> str:
+    """Arm once and describe the selected displayed waveforms from the stopped acquisition."""
+    _validate_timeout(timeout_s)
+    if (not isinstance(channels, list) or not channels or any(ch not in ANALOG_CHANNELS for ch in channels)
+            or len(set(channels)) != len(channels)):
+        raise ValueError("channels must be a nonempty list of distinct analog channels")
+    _driver(scope, "supports_trigger_wait", "Single-shot waveform capture")
+    for channel in channels:
+        validate_analog_channel(scope, channel)
+        require_channel_enabled(scope, channel)
+    if cancel_event is not None and cancel_event.is_set():
+        return "Cancelled before arming"
+    warnings = _set_capture_trigger(scope, trigger) if trigger is not None else []
+    context = _describe_trigger(get_trigger_settings(scope))
+    status_before_arm = scope.query(":TRIGger:STATus?").strip().upper()
+    if status_before_arm not in TRIGGER_STATUSES:
+        raise RuntimeError(f"Unexpected trigger status: {status_before_arm!r}")
+    status, saw_trigger, outcome, waited_s = _wait_for_status(
+        scope, timeout_s, cancel_event, status_before_arm=status_before_arm)
+    last_status = "WAIT (armed)" if status == "WAIT" else status or "unknown"
+    if outcome == "cancelled":
+        return "\n".join([f"Capture cancelled | last status {last_status}", context, *warnings])
+    if outcome == "timeout":
+        if status in ("STOP", "TD") and not saw_trigger:
+            last_status += " (also reported before arming)"
+        header = f"Timed out after {waited_s:g} s | last status {last_status}"
+        if saw_trigger:
+            header += " | trigger observed, STOP unconfirmed"
+        return "\n".join([header, context, *warnings])
+
+    evidence = "trigger observed (TD → STOP)" if saw_trigger else "TD status not observed"
+    sections = ["\n".join([f"Acquisition stopped | {evidence}", context, *warnings])]
+    for channel in channels:
+        if cancel_event is not None and cancel_event.is_set():
+            return "\n".join(["Capture cancelled | last status STOP", context, *warnings])
+        data = get_waveform(scope, channel, require_enabled=True)
+        if scope.query(":TRIGger:STATus?").strip().upper() != "STOP":
+            raise RuntimeError("The scope resumed during waveform readout. The captured record may have changed.")
+        sections.append(describe_waveform(data))
+    return "\n\n".join(sections)
