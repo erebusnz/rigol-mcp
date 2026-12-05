@@ -7,11 +7,16 @@ the active :class:`~rigol_mcp.drivers.ScopeDriver`, selected once per connection
 
 import math
 import os
+import select
 import time
+from contextlib import suppress
+from functools import wraps
 
 import pyvisa
 
+from rigol_mcp.lan import CHECK_TIMEOUT_MS, REPLY_ERRORS, LanBatch, OutOfStepError, verify_in_step
 from rigol_mcp.models import ModelCapabilities, capabilities_for
+from rigol_mcp.scpi import program_headers
 
 from rigol_mcp.drivers import (
     ScopeDriver,
@@ -67,6 +72,7 @@ _READBACK_INTERVAL = 0.05
 # Module-level cached connection
 _rm: pyvisa.ResourceManager | None = None
 _scope: pyvisa.resources.Resource | None = None
+_verified_lan_scope: pyvisa.resources.Resource | None = None
 _driver: ScopeDriver | None = None
 _idn: str | None = None  # identity/capabilities belong to this connection, not the driver
 
@@ -252,41 +258,121 @@ def _open_usb_scope() -> tuple[pyvisa.ResourceManager, pyvisa.resources.Resource
     raise RuntimeError(message)
 
 
+_LAN_DRAIN_LIMIT_S = 1.0
+
+
+def _raw_socket(scope):
+    """The socket behind a pyvisa-py raw-socket (``::SOCKET``) session, else None."""
+    try:
+        interface = scope.visalib.sessions[scope.session].interface
+    except Exception:
+        return None
+    return interface if hasattr(interface, "recv") and hasattr(interface, "fileno") else None
+
+
+def _device_clear(scope) -> None:
+    """Clear a VISA resource, bounding raw socket drains.
+
+    A closed socket stays readable, so pyvisa-py's clear can spin indefinitely.
+    An incomplete drain must fail so later commands cannot consume stale replies.
+    """
+    sock = _raw_socket(scope)
+    if sock is None:
+        scope.clear()
+        return
+    pending = getattr(scope.visalib.sessions[scope.session], "_pending_buffer", None)
+    if pending is not None:
+        pending.clear()
+    deadline = time.monotonic() + _LAN_DRAIN_LIMIT_S
+    while (remaining := deadline - time.monotonic()) > 0:
+        readable, _, _ = select.select([sock], [], [], min(0.1, remaining))
+        if not readable and time.monotonic() < deadline:
+            return
+        if readable and not sock.recv(4096):
+            raise ConnectionError("Scope closed the LAN connection")
+    raise TimeoutError("Scope LAN receive buffer did not drain")
+
+
 def get_scope() -> pyvisa.resources.Resource:
-    """Return cached VISA connection, opening it if needed."""
-    global _rm, _scope
-    if _scope is None:
-        if usb_in_use():
-            # USB: auto-detect WinUSB (@py) vs the native USBTMC driver (@ivi/NI-VISA).
-            _rm, _scope = _open_usb_scope()
+    """Return a fully initialized connection, opening it if needed."""
+    global _rm, _scope, _idn, _verified_lan_scope
+    if _scope is not None:
+        return _scope
+
+    usb = usb_in_use()
+    rm = scope = None
+    try:
+        if usb:
+            rm, scope = _open_usb_scope()
         else:
-            # LAN: raw socket over the pure-Python backend (no NI-VISA dependency).
-            _rm = pyvisa.ResourceManager("@py")
-            _scope = _rm.open_resource(get_lan_resource_string())
-        _scope.timeout = _USB_TIMEOUT_MS if usb_in_use() else _LAN_TIMEOUT_MS
-        # chunk_size has no measurable effect on USB read reliability here (block reads
-        # use exact byte counts), and a large value keeps the LAN socket fast.
-        _scope.chunk_size = 1024 * 1024
-        _scope.write_termination = "\n"
-        _scope.read_termination = "\n"
+            address = get_lan_resource_string()
+            rm = pyvisa.ResourceManager("@py")
+            scope = rm.open_resource(address)
+        scope.timeout = _USB_TIMEOUT_MS if usb else _LAN_TIMEOUT_MS
+        scope.chunk_size = 1024 * 1024
+        scope.write_termination = "\n"
+        scope.read_termination = "\n"
         if not _skip_usb_clear():
             try:
-                _scope.clear()  # flush any stale data left in the receive buffer
+                _device_clear(scope)
             except pyvisa.errors.VisaIOError:
-                # Some backends do not support VISA device clear; this initial
-                # flush is only a best-effort cleanup.
-                pass
-        _scope.write("*CLS")  # clear the SCPI error queue (clear() only flushes I/O buffers)
-    return _scope
+                pass  # Some VISA backends do not support device clear.
+        scope.write("*CLS")
+        identity = None
+        if not usb:
+            scope.timeout = CHECK_TIMEOUT_MS
+            identity = verify_in_step(scope)
+            scope.timeout = _LAN_TIMEOUT_MS
+    except BaseException:
+        if scope is not None:
+            with suppress(Exception):
+                scope.close()
+        if rm is not None:
+            _close_rm(rm)
+            if _rm is rm:
+                _rm = None
+        raise
+    _rm, _scope, _idn = rm, scope, identity
+    _verified_lan_scope = None if usb else scope
+    return scope
+
+
+def checked_lan_operation(fn):
+    """Verify one complete operation on the cached LAN connection, including nested reads."""
+    @wraps(fn)
+    def checked(scope, *args, **kwargs):
+        if _verified_lan_scope is None or scope is not _verified_lan_scope:
+            return fn(scope, *args, **kwargs)
+        batch = LanBatch(scope, _idn)
+        try:
+            try:
+                return fn(batch, *args, **kwargs)
+            except Exception:
+                if scope is _scope and batch.pending == "block":
+                    invalidate_scope()  # An incomplete binary payload cannot accept a text check.
+                raise
+            finally:
+                if scope is _scope:
+                    batch.verify()  # A refusal can depend on a read just as a success can.
+        except REPLY_ERRORS as exc:
+            if batch.io_failure is None and batch.pending != "block":
+                raise  # Local errors, e.g. a file that could not be opened.
+            if scope is _scope:
+                invalidate_scope()
+            if batch.wrote:
+                raise RuntimeError("Scope commands may already have taken effect. Their outcome "
+                                   f"is unverified. Read the scope state before retrying. ({exc})") from exc
+            raise
+    return checked
 
 
 def invalidate_scope() -> None:
     """Close and discard the cached connection so the next call reconnects."""
-    global _scope, _driver, _idn
+    global _scope, _driver, _idn, _verified_lan_scope
     if _scope is not None:
         if not _skip_usb_clear():
             try:
-                _scope.clear()
+                _device_clear(_scope)
             except Exception:
                 pass
         try:
@@ -296,6 +382,7 @@ def invalidate_scope() -> None:
         _scope = None
     _driver = None
     _idn = None
+    _verified_lan_scope = None
 
 
 def disconnect_scope() -> dict:
@@ -303,13 +390,14 @@ def disconnect_scope() -> dict:
 
     The caller must hold the server's scope lock. A later tool may reconnect.
     """
-    global _scope, _driver, _rm, _idn
+    global _scope, _driver, _rm, _idn, _verified_lan_scope
     connected = _scope is not None
     if _scope is not None:
         _scope.close()  # keep the reference and propagate failure if close fails
         _scope = None
     _driver = None
     _idn = None
+    _verified_lan_scope = None
     if _rm is not None:
         _rm.close()
         _rm = None
@@ -361,7 +449,11 @@ def set_driver_from_idn(idn_str: str) -> ScopeDriver | None:
     Returns the selected driver, or None if no driver matched.
     """
     global _driver, _idn
-    _idn = idn_str.strip()
+    identity = idn_str.strip()
+    if _verified_lan_scope is not None and identity != _idn:
+        invalidate_scope()
+        raise OutOfStepError("The live identity differs from the verified LAN connection.")
+    _idn = identity
     _driver = None
     try:
         _driver = driver_for(idn_str)
@@ -372,6 +464,16 @@ def set_driver_from_idn(idn_str: str) -> ScopeDriver | None:
     return _driver
 
 
+def confirm_identity(scope, identity: str) -> str:
+    """Compare a fresh identity reply with the one used to select the driver."""
+    identity = identity.strip()
+    if identity != _get_idn(scope):
+        invalidate_scope()
+        raise OutOfStepError(f"Scope replies may be out of step: *IDN? returned {identity[:60]!r}.")
+    return identity
+
+
+@checked_lan_operation
 def check_scpi_error(scope: pyvisa.resources.Resource) -> str | None:
     """Drain the SCPI error queue. Returns the first error encountered, None if queue was clear.
 
@@ -411,10 +513,12 @@ def _drain_scpi_errors(
     return first_err, missing_reply
 
 
+@checked_lan_operation
 def get_cursor_mode(scope: pyvisa.resources.Resource) -> str:
     return scope.query(":CURSor:MODE?").strip()
 
 
+@checked_lan_operation
 def set_cursor_mode(scope: pyvisa.resources.Resource, mode: str) -> None:
     """Set cursor mode: OFF, MANUAL, TRACK."""
     scope.write(f":CURSor:MODE {mode.upper()}")
@@ -422,6 +526,7 @@ def set_cursor_mode(scope: pyvisa.resources.Resource, mode: str) -> None:
         raise RuntimeError(f"SCPI error after :CURSor:MODE: {err}")
 
 
+@checked_lan_operation
 def set_cursor_positions(
     scope: pyvisa.resources.Resource,
     mode: str,
@@ -476,6 +581,7 @@ def _invalid_readout(value) -> bool:
     return not math.isfinite(number) or abs(number) >= _INVALID_SENTINEL
 
 
+@checked_lan_operation
 def get_cursor_values(scope: pyvisa.resources.Resource) -> dict:
     """Retry unavailable cursor readouts briefly, then label any remaining invalid values."""
     deadline = time.monotonic() + _READBACK_TIMEOUT
@@ -503,11 +609,17 @@ def get_cursor_values(scope: pyvisa.resources.Resource) -> dict:
         time.sleep(min(_READBACK_INTERVAL, remaining))
 
 
+@checked_lan_operation
 def send_raw(scope: pyvisa.resources.Resource, command: str) -> str:
     """Send an arbitrary SCPI command; returns response for queries, empty string otherwise.
     Automatically checks the error queue after writes and raises on SCPI errors."""
-    if command.strip().endswith("?"):
-        return scope.query(command).strip()
+    command = command.strip("\r\n")
+    if any(header.endswith("?") for header in program_headers(command)):
+        response = scope.query(command).strip()
+        if isinstance(scope, LanBatch):
+            # A raw query can itself return an identity-shaped string.
+            scope.verify(pair=True)
+        return response
     scope.write(command)
     if err := check_scpi_error(scope):
         raise RuntimeError(f"SCPI error after '{command}': {err}")
@@ -537,21 +649,25 @@ def _acquisition_command(scope, command: str, expected: set[str] | None) -> str:
         time.sleep(min(_READBACK_INTERVAL, remaining))
 
 
+@checked_lan_operation
 def run(scope: pyvisa.resources.Resource) -> str:
     """Start continuous acquisition and wait briefly for an active trigger status."""
     return _acquisition_command(scope, ":RUN", {"TD", "WAIT", "RUN", "AUTO"})
 
 
+@checked_lan_operation
 def stop(scope: pyvisa.resources.Resource) -> str:
     """Stop acquisition and confirm STOP before returning."""
     return _acquisition_command(scope, ":STOP", {"STOP"})
 
 
+@checked_lan_operation
 def single(scope: pyvisa.resources.Resource) -> str:
     """Arm one acquisition; return a settled status snapshot without waiting for a trigger."""
     return _acquisition_command(scope, ":SINGle", None)
 
 
+@checked_lan_operation
 def autoscale(scope: pyvisa.resources.Resource) -> None:
     """Run the scope's auto-setup (timebase, vertical scale, trigger).
 
@@ -570,9 +686,13 @@ def autoscale(scope: pyvisa.resources.Resource) -> None:
         raise RuntimeError(f"SCPI error after autoscale: {err}")
 
 
+@checked_lan_operation
 def idn(scope: pyvisa.resources.Resource) -> str:
     """Return the instrument identification string."""
-    return scope.query("*IDN?").strip()
+    identity = scope.query("*IDN?").strip()
+    if scope is _scope or isinstance(scope, LanBatch):
+        set_driver_from_idn(identity)
+    return identity
 
 
 def connection_info() -> dict:
@@ -630,6 +750,7 @@ MEASURE_ITEMS = ALL_SINGLE_SOURCE_ITEMS
 MEASURE_ITEMS_TWO_SOURCE = ALL_TWO_SOURCE_ITEMS
 
 
+@checked_lan_operation
 def measure(scope: pyvisa.resources.Resource, channel: str, item: str) -> str:
     """Query a single-source built-in measurement. Returns the raw value string."""
     ch = channel.upper()
@@ -649,6 +770,7 @@ def measure(scope: pyvisa.resources.Resource, channel: str, item: str) -> str:
     return value
 
 
+@checked_lan_operation
 def measure_between(
     scope: pyvisa.resources.Resource,
     source1: str,
@@ -687,6 +809,7 @@ _WAVEFORM_DATA_RETRY_S = 6.0
 _INVALID_SENTINEL = 9.0e37
 
 
+@checked_lan_operation
 def ensure_channel_displayed(scope: pyvisa.resources.Resource, channel: str) -> str | None:
     """Enable a CHANn source's display if it is OFF, so measurements don't silently
     return the 9.9E37 invalid sentinel.
@@ -727,6 +850,7 @@ def annotate_measurement_value(value: str) -> str:
     return value
 
 
+@checked_lan_operation
 def get_scope_state(scope: pyvisa.resources.Resource) -> dict:
     """Return a snapshot of the scope's current configuration."""
     channels = get_capabilities(scope).analog_channels
@@ -763,6 +887,7 @@ def get_scope_state(scope: pyvisa.resources.Resource) -> dict:
     return state
 
 
+@checked_lan_operation
 def set_channel(
     scope: pyvisa.resources.Resource,
     channel: str,
@@ -806,6 +931,7 @@ def set_channel(
         raise RuntimeError(f"SCPI error in set_channel({ch}): {err}")
 
 
+@checked_lan_operation
 def set_timebase(
     scope: pyvisa.resources.Resource,
     scale: float | None = None,
@@ -820,6 +946,7 @@ def set_timebase(
         raise RuntimeError(f"SCPI error in set_timebase: {err}")
 
 
+@checked_lan_operation
 def set_trigger(
     scope: pyvisa.resources.Resource,
     source: str | None = None,
@@ -876,6 +1003,7 @@ def set_trigger(
             invalidate_scope()
 
 
+@checked_lan_operation
 def get_waveform(scope: pyvisa.resources.Resource, channel: str) -> dict:
     """Download waveform data for a channel (screen buffer, NORM mode).
 
@@ -1051,6 +1179,7 @@ def _read_block_via_bytecount(scope: pyvisa.resources.Resource, *, expected_leng
     return raw[:-1]
 
 
+@checked_lan_operation
 def screenshot_png(scope: pyvisa.resources.Resource) -> bytes:
     """Return raw PNG bytes from the scope display.
 

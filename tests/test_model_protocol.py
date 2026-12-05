@@ -162,6 +162,36 @@ async def test_mcp_reports_extended_channels_without_implying_dialect_support(us
         assert not (await client.call_tool("disconnect", {})).is_error
 
 
+@pytest.mark.parametrize("options,returns_points", [
+    ({}, False),
+    ({"return_points": True}, True),
+    ({"raw_data": True}, True),
+    ({"return_points": False, "raw_data": True}, False),
+])
+async def test_mcp_waveform_response(usb_connections, protocol_mode, options, returns_points):
+    scope = state_scope("DHO802", ("CHAN1", "CHAN2"))
+    scope.responses.update({
+        ":CHAN1:DISP?": "1",
+        ":WAV:PRE?": "2,0,3,1,1e-6,0,0,1,0,0",
+        ":WAV:DATA?": "1,2,3\n",
+    })
+    usb_connections.append(scope)
+    async with Client(srv.server, mode=protocol_mode, read_timeout_seconds=5) as client:
+        listed = await client.list_tools()
+        tool = next(tool for tool in listed.tools if tool.name == "get_waveform")
+        assert tool.input_schema["properties"]["return_points"]["type"] == "boolean"
+        result = await client.call_tool("get_waveform", {"channel": "CHAN1", **options})
+
+    assert not result.is_error
+    assert ":WAV:MODE NORM" in scope.written
+    if returns_points:
+        waveform = json.loads(result.content[0].text)
+        assert waveform["times_s"] == [0, 1e-6, 2e-6]
+        assert waveform["voltages_v"] == [1, 2, 3]
+    else:
+        assert result.content[0].text.startswith("=== Waveform: CHAN1 ===")
+
+
 @pytest.mark.parametrize("model", ["MHO98", "MHO984"])
 async def test_mcp_mho900_identification_measurement_waveform_and_limits(usb_connections, tmp_path, protocol_mode, model):
     scope = state_scope(model, ("CHAN1", "CHAN2", "CHAN3", "CHAN4"))
@@ -194,7 +224,7 @@ async def test_mcp_mho900_identification_measurement_waveform_and_limits(usb_con
             "source1": "CHAN1", "source2": "CHAN4", "item": "RDELAY",
         })
         assert not delay.is_error and "1e-6" in delay.content[0].text
-        waveform = await client.call_tool("get_waveform", {"channel": "CHAN4", "raw_data": True})
+        waveform = await client.call_tool("get_waveform", {"channel": "CHAN4", "return_points": True})
         assert not waveform.is_error
         assert json.loads(waveform.content[0].text)["voltages_v"] == [1, 2, 3]
         assert scope.queries.count("*IDN?") == 1

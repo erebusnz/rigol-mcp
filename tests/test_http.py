@@ -313,13 +313,13 @@ async def test_cancelled_http_screenshot_finishes_recovery_before_next_tool(
     events = []
 
     def capture(scope):
-        events.append(("capture", time.monotonic(), threading.get_ident()))
+        events.append(("capture", time.perf_counter(), threading.get_ident()))
         entered.set()
         assert release.wait(5)
         return b"fake png"
 
     def record(name):
-        events.append((name, time.monotonic(), threading.get_ident()))
+        events.append((name, time.perf_counter(), threading.get_ident()))
         return {}
 
     monkeypatch.setenv("RIGOL_SCREENSHOT_DIR", str(tmp_path))
@@ -359,7 +359,6 @@ async def test_cancelled_http_screenshot_finishes_recovery_before_next_tool(
             assert all(not result.is_error for result in results)
     names = [e[0] for e in events]
     assert names == ["capture", "invalidate", "disconnect", "read", "disconnect"]
-    # Windows timers can wake within one monotonic clock tick of the deadline.
-    assert events[3][1] - events[1][1] >= 0.05 - time.get_clock_info("monotonic").resolution
+    assert events[3][1] - events[1][1] >= 0.05
     assert len({e[2] for e in events}) == 1
     assert list(tmp_path.glob("*.png")), "Cancelled active tool must still finish saving its result"

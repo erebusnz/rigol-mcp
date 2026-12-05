@@ -1,4 +1,4 @@
-"""Frozen acquisition export: streamed uint8 files and a self-describing manifest.
+"""Frozen acquisition export: streamed binary sample files and a self-describing manifest.
 
 Only validated, contiguous chunks are committed. No acquisition control commands
 are sent, and a failed transfer is never retried against a potentially different record.
@@ -14,8 +14,10 @@ from pathlib import Path
 import pyvisa
 
 from rigol_mcp.drivers import MemoryTransferError
+from rigol_mcp.lan import LanBatch, OutOfStepError
 from rigol_mcp.scope import (
     get_driver, get_scope_state, check_scpi_error, invalidate_scope, validate_analog_channel,
+    checked_lan_operation, confirm_identity,
 )
 from rigol_mcp.models import ANALOG_CHANNELS
 
@@ -39,7 +41,7 @@ class _ExportSession:
         def guarded(*args, **kwargs):
             try:
                 return value(*args, **kwargs)
-            except (pyvisa.errors.VisaIOError, OSError, UnicodeError):
+            except (pyvisa.errors.VisaIOError, OSError, UnicodeError, OutOfStepError):
                 object.__setattr__(self, "transport_failed", True)
                 raise
 
@@ -48,12 +50,17 @@ class _ExportSession:
     def __setattr__(self, name, value):
         setattr(self._resource, name, value)
 
+    def verify_reads(self):
+        if isinstance(self._resource, LanBatch) and self._resource.pending:
+            self.query("*IDN?")
 
+
+@checked_lan_operation
 def get_acquisition_info(scope) -> dict:
     driver = get_driver(scope)
     state = get_scope_state(scope)
     result = {
-        "instrument": scope.query("*IDN?").strip(), "dialect": driver.name,
+        "dialect": driver.name,
         "status": state["trigger"]["status"],
         "enabled_channels": [ch for ch, cfg in state["channels"].items()
                              if cfg["display"].upper() in ("1", "ON")],
@@ -67,10 +74,12 @@ def get_acquisition_info(scope) -> dict:
         result["warnings"] = [f"Acquisition metadata/RAW export not implemented for {driver.name}"]
     elif not driver.memory_chunk_points:
         result["warnings"] = [f"RAW export not implemented for {driver.name}"]
+    result["instrument"] = confirm_identity(scope, scope.query("*IDN?"))
     return result
 
 
-def _preamble(scope) -> dict:
+def _record_preamble(scope, driver, channel: str, *, select_record: bool = True) -> dict:
+    record_points = driver.prepare_memory(scope, channel) if select_record else None
     raw = scope.query(":WAV:PRE?").strip()
     fields = raw.split(",")
     if len(fields) != 10:
@@ -79,11 +88,14 @@ def _preamble(scope) -> dict:
             "xreference", "yincrement", "yorigin", "yreference")
     pre = dict(zip(keys, map(float, fields)))
     if (not all(math.isfinite(v) for v in pre.values())
-            or pre["format"] != 0 or pre["type"] != 2
+            or pre["format"] != driver.memory_format_code or pre["type"] != 2
             or pre["points"] < 1 or not pre["points"].is_integer()
             or pre["xincrement"] <= 0 or pre["yincrement"] <= 0):
-        raise ValueError(f"Invalid RAW BYTE preamble: {raw!r}")
+        raise ValueError(f"Invalid RAW {driver.memory_format} preamble: {raw!r}")
     pre["points"] = int(pre["points"])
+    if record_points is not None and pre["points"] != record_points:
+        raise RuntimeError(f"{channel} reported {record_points:,} waveform points (:WAV:POIN?) "
+                           f"and {pre['points']:,} preamble points (:WAV:PRE?). Export stopped.")
     pre["raw"] = raw
     return pre
 
@@ -95,6 +107,7 @@ def _require_stopped(scope):
                            "complete, or explicitly use stop before exporting. Transfer aborted.")
 
 
+@checked_lan_operation
 def export_acquisition(scope, channels=None, output_dir=None) -> dict:
     session = _ExportSession(scope)
     try:
@@ -132,15 +145,15 @@ def _export_acquisition(scope, channels=None, output_dir=None) -> dict:
     folder = Path(tempfile.mkdtemp(prefix="acquisition-", dir=root))
     manifest_path = folder / "manifest.json"
     manifest = {
-        "schema_version": 1, "source": "acquisition_memory", "transfer_format": "BYTE",
-        "dtype": "uint8", "export_started_at": datetime.now(timezone.utc).isoformat(),
+        "schema_version": 1, "source": "acquisition_memory", "transfer_format": driver.memory_format,
+        "dtype": driver.memory_dtype, "export_started_at": datetime.now(timezone.utc).isoformat(),
         "acquisition_timestamp": None, "acquisition": info, "complete": False,
         "requested_channels": channels, "requested_range": "complete_record",
         "channels": {}, "warnings": [
             "Acquisition timestamp and completion history are unavailable; STOP and RAW metadata "
             "are checked. Do not operate the scope during export."],
         "time_formula": "xorigin + (zero_based_sample_index - xreference) * xincrement",
-        "value_formula": "(uint8_sample - yorigin - yreference) * yincrement",
+        "value_formula": f"(uint{8 * driver.memory_sample_bytes}_sample - yorigin - yreference) * yincrement",
         "probe_scaling_applied": True,
     }
 
@@ -160,8 +173,7 @@ def _export_acquisition(scope, channels=None, output_dir=None) -> dict:
     try:
         # Read every preamble before transferring any samples.
         for ch in channels:
-            driver.prepare_memory(scope, ch)
-            pre = _preamble(scope)
+            pre = _record_preamble(scope, driver, ch)
             cfg = dict(info["settings"]["channels"][ch])
             cfg["units"] = scope.query(f":{ch}:UNIT?").strip()
             manifest["channels"][ch] = {
@@ -174,6 +186,7 @@ def _export_acquisition(scope, channels=None, output_dir=None) -> dict:
             }
             if not math.isclose(1 / pre["xincrement"], info["sample_rate_hz"], rel_tol=1e-5):
                 manifest["warnings"].append(f"{ch}: preamble sample interval differs from acquisition sample rate")
+        scope.verify_reads()
         axes = {(v["expected_points"], v["time_increment_s"], v["time_start_s"])
                 for v in manifest["channels"].values()}
         manifest["timestamps_aligned"] = len(axes) == 1
@@ -181,24 +194,25 @@ def _export_acquisition(scope, channels=None, output_dir=None) -> dict:
             manifest["warnings"].append("Channels have different time axes; use each channel's preamble")
         save()
         for ch, meta in manifest["channels"].items():
-            driver.prepare_memory(scope, ch)
-            if _preamble(scope) != meta["preamble"]:
+            if _record_preamble(scope, driver, ch) != meta["preamble"]:
                 raise RuntimeError(f"{ch}: preamble changed before transfer")
             with (folder / meta["file"]).open("wb") as output:
                 for start in range(1, meta["expected_points"] + 1, driver.memory_chunk_points):
                     _require_stopped(scope)
                     stop = min(start + driver.memory_chunk_points - 1, meta["expected_points"])
                     data = driver.read_memory_chunk(scope, start, stop)
+                    scope.verify_reads()
                     output.write(data)
                     output.flush()
-                    meta["points"] += len(data)
+                    meta["points"] += len(data) // driver.memory_sample_bytes
                     meta["chunks"] += 1
                     meta["exported_range"] = [1, meta["points"]]  # inclusive SCPI indices
                     meta["duration_s"] = (meta["points"] - 1) * meta["time_increment_s"]
                     save()
-            if (folder / meta["file"]).stat().st_size != meta["points"]:
+            if (folder / meta["file"]).stat().st_size != meta["points"] * driver.memory_sample_bytes:
                 raise RuntimeError(f"{ch}: file sample count mismatch")
-            if _preamble(scope) != meta["preamble"]:
+            pre = _record_preamble(scope, driver, ch, select_record=driver.preamble_tracks_selected_range)
+            if pre != meta["preamble"]:
                 raise RuntimeError(f"{ch}: preamble changed during transfer")
             meta["complete"] = True
         _require_stopped(scope)
@@ -224,6 +238,7 @@ def _export_acquisition(scope, channels=None, output_dir=None) -> dict:
             if err := check_scpi_error(scope):
                 raise RuntimeError(err)
             actual = {key: scope.query(f":WAV:{key}?").strip() for key in saved}
+            scope.verify_reads()
             if actual != saved:
                 raise RuntimeError(f"Transfer settings readback differs: {actual}")
             manifest["transfer_settings_restored"] = True
