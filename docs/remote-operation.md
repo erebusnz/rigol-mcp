@@ -20,7 +20,7 @@ its USB or Ethernet connection before starting the HTTP service.
 To run the published package, pass the absolute path to the server's settings file.
 
 ```sh
-uvx --python 3.13 --env-file "/absolute/path/to/rigol.env" rigol-mcp@0.1.0 --transport http
+uvx --python 3.13 --env-file "/absolute/path/to/rigol.env" rigol-mcp@0.1.1 --transport http
 ```
 
 From a checkout, run the following command in the repository directory.
