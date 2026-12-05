@@ -13,6 +13,7 @@ import pyvisa
 import pytest
 
 import rigol_mcp.server as srv
+from rigol_mcp import acquisition_settings as acq
 from rigol_mcp import scope as sc
 from tests.conftest import FakeScope
 
@@ -54,23 +55,29 @@ async def test_disconnect_does_not_open_scope(monkeypatch):
     assert '"connected": false' in result[0].text
 
 
-async def test_cancelling_trigger_wait_releases_instrument_worker(monkeypatch):
+@pytest.mark.parametrize("tool,arguments", [
+    ("wait_for_trigger", {"timeout_s": 5}),
+    ("arm_and_get_waveforms", {"channels": ["CHAN1"], "timeout_s": 5}),
+])
+async def test_cancelling_trigger_wait_releases_instrument_worker(monkeypatch, tool, arguments):
     entered = threading.Event()
 
     def waiting_status():
-        entered.set()
+        if tool == "wait_for_trigger" or ":SINGle" in scope.written:
+            entered.set()
         return "WAIT"
 
     scope = FakeScope(responses={
         "*IDN?": "RIGOL TECHNOLOGIES,DHO804,DHO8A000000000,00.01.01",
         ":TRIGger:STATus?": waiting_status,
+        ":CHAN1:DISP?": "1", ":SYSTem:ERRor?": "0", ":TRIGger:MODE?": "PULS",
     })
     scope.timeout = 30_000
     monkeypatch.setattr(srv, "get_scope", lambda: scope)
     monkeypatch.setattr(srv, "disconnect_scope", lambda: {"connected": False})
     monkeypatch.setattr(srv, "_MIN_INTERVAL", 0)
     async with srv._instrument_lifespan(srv.server):
-        waiting = asyncio.create_task(srv.call_tool("wait_for_trigger", {"timeout_s": 5}))
+        waiting = asyncio.create_task(srv.call_tool(tool, arguments))
         assert await asyncio.to_thread(entered.wait, 2)
         waiting.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -78,6 +85,27 @@ async def test_cancelling_trigger_wait_releases_instrument_worker(monkeypatch):
         result = await asyncio.wait_for(srv.call_tool("disconnect", {}), timeout=1)
         assert '"connected": false' in result[0].text
         assert scope.timeout == 30_000
+        assert scope.written == ([":SINGle"] if tool == "arm_and_get_waveforms" else [])
+
+
+@pytest.mark.parametrize("tool", ["arm_single", "single", "arm_and_get_waveforms"])
+async def test_read_failure_after_arm_never_rearms(monkeypatch, tool):
+    def fail():
+        raise _tmo()
+
+    scope = FakeScope(responses={
+        "*IDN?": "RIGOL TECHNOLOGIES,DHO804,TEST,1",
+        ":SYSTem:ERRor?": "0", ":CHAN1:DISP?": "1", ":TRIGger:MODE?": "PULS",
+        ":TRIGger:STATus?": "STOP" if tool == "arm_and_get_waveforms" else fail,
+        ":WAV:PRE?": "2,0,3,1,1e-6,0,0,1,0,0", ":WAV:DATA?": fail,
+    })
+    monkeypatch.setattr(srv, "get_scope", lambda: scope)
+    monkeypatch.setattr(sc, "_READBACK_TIMEOUT", 0)
+    monkeypatch.setattr(acq, "_STATUS_SETTLE", 0)
+    arguments = {"channels": ["CHAN1"]} if tool == "arm_and_get_waveforms" else {}
+    with pytest.raises(pyvisa.errors.VisaIOError):
+        await srv._dispatch_tool(tool, arguments)
+    assert scope.written.count(":SINGle") == 1 and invalidated == [1]
 
 
 async def test_trigger_wait_does_not_restart_its_deadline_on_io_error(monkeypatch):

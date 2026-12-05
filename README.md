@@ -111,7 +111,8 @@ From your client, ask **“Use `idn` to identify the scope, then show me which c
 | Task | Tools | What you can do |
 |---|---|---|
 | Inspect the instrument | `idn`, `get_scope_state`, `get_acquisition_info` | Identify the scope, read channel and trigger settings, and check acquisition status and available transfer modes. |
-| Control acquisition | `run`, `stop`, `single`, `autoscale`, `wait_for_trigger` | Run continuously, freeze the record, arm a single capture, autoscale, or wait for a running scope to report a trigger. |
+| Control acquisition | `run`, `stop`, `arm_single` (alias `single`), `autoscale`, `wait_for_trigger` | Run continuously, freeze the record, arm once and return status, autoscale, or wait for a running scope to report a trigger. |
+| Capture the next event | `arm_and_get_waveforms` | Arm once and wait for a stopped acquisition. Receive the displayed waveform analysis for each selected channel. [Single-shot capture](https://github.com/erebusnz/rigol-mcp/blob/main/docs/acquisition-export.md#single-shot-capture) |
 | Set channels and timebase | `set_channel`, `set_timebase` | Set channel scale, offset, coupling and probe ratio, or change the time per division and horizontal offset. |
 | Configure triggering and acquisition | `set_trigger`, `set_trigger_options`, `set_acquisition` | Configure the edge trigger, sweep, holdoff and coupling. Choose the acquisition type, average count and memory depth. [Capture settings](https://github.com/erebusnz/rigol-mcp/blob/main/docs/acquisition-export.md#capture-settings) |
 | Take measurements | `measure`, `measure_between` | Read voltage, frequency, rise time, and other single-channel measurements, or measure delay and phase between channels. |

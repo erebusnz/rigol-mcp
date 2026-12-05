@@ -21,10 +21,24 @@ Use `set_acquisition` to select normal (`NORM`), peak detect (`PEAK`), or averag
 
 On a running scope, `wait_for_trigger` returns `triggered: true` when it observes `TD` and `triggered: false` on timeout. The status is `null` if the timeout expires before the first reading. If the scope reports `STOP`, `triggered` is `null`. For a single capture, check for `STOP` with `get_acquisition_info` before exporting.
 
+## Single-shot capture
+
+Use `arm_single` (alias `single`) when you want control back to generate the event yourself. To wait for the event and read it in one call, use `arm_and_get_waveforms` with the enabled analog channels you want to inspect. For example, these arguments trigger on CH2 and return the usual `get_waveform` text for CH1 and CH2, in that order.
+
+```json
+{"channels": ["CHAN1", "CHAN2"], "trigger": {"source": "CHAN2", "slope": "NEG", "level": 1.5}, "timeout_s": 10}
+```
+
+Omit `trigger` to use the current setup. Explicit edge settings persist. Each result includes the trigger mode read back before arming. For an edge trigger it also includes the source, slope, and level. The wait defaults to 5 seconds and accepts positive values up to 120 seconds.
+
+On timeout, the tool returns the trigger setup and last observed status without waveform data. `WAIT (armed)` means the scope can still capture a later event. `STOP (also reported before arming)` means the scope already showed `STOP` and the call timed out before it could verify a new stopped record.
+
+A stopped acquisition stays available for inspection or export. **Trigger observed** means the tool saw `TD` and then `STOP` for this shot. **TD status not observed** means polling saw `STOP` without identifying a `TD` for this shot. A fast trigger and a manual stop can both produce this result.
+
 ## Capture and export
 
-1. Enable the channels you want and set the timebase and trigger before acquiring. Use `single` for a triggered capture, or `stop` to freeze the current acquisition.
-2. Call `get_acquisition_info`. Check for `STOP`, the enabled channels, and `acquisition_memory` in `supported_transfer_modes`. After `single`, allow the trigger event to occur. A manually stopped record also reports `STOP`.
+1. Enable the channels you want and set the timebase and trigger before acquiring. Use `arm_single` for a triggered capture, or `stop` to freeze the current acquisition.
+2. Call `get_acquisition_info`. Check for `STOP`, the enabled channels, and `acquisition_memory` in `supported_transfer_modes`. After `arm_single`, allow the trigger event to occur. A manually stopped record also reports `STOP`.
 3. Call `export_acquisition` with `{}` for all enabled analog channels, or select channels as in the example below. Leave the front panel and other SCPI clients idle until it returns.
 4. Check `complete`, `manifest_current`, and `warnings` in the result. Open the returned `manifest_path`. If you use a remote server, copy the entire acquisition directory, including its binary files, to your analysis computer.
 
