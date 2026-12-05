@@ -17,7 +17,13 @@ Install rigol-mcp on the computer connected to the scope. Configure and verify
 its USB or Ethernet connection before starting the HTTP service.
 [Installation](../README.md#installation) · [Server to scope](../README.md#server-to-scope)
 
-From the repository directory, run:
+To run the published package, pass the absolute path to the server's settings file.
+
+```sh
+uvx --python 3.13 --env-file "/absolute/path/to/rigol.env" rigol-mcp@0.1.0 --transport http
+```
+
+From a checkout, run the following command in the repository directory.
 
 ```sh
 uv run rigol-mcp --transport http
@@ -30,7 +36,7 @@ clients use it.
 
 ## Server settings
 
-Set these in the server's `.env` or process environment, or use the listed CLI
+Set these in the server's settings file or process environment, or use the listed CLI
 flags. Existing environment variables take precedence over `.env`; CLI flags
 override their corresponding settings. Restart the server after changes.
 
@@ -56,7 +62,7 @@ Generate a token with a password manager or with OpenSSL.
 openssl rand -hex 32
 ```
 
-Keep the scope connection settings and add these to the server's `.env`,
+Keep the scope connection settings and add these to the server's settings file,
 replacing the token placeholder with the generated value:
 
 ```dotenv
@@ -66,7 +72,7 @@ RIGOL_MCP_PORT=8000
 RIGOL_MCP_TOKEN=REPLACE_WITH_YOUR_GENERATED_TOKEN
 ```
 
-Start the server with `uv run rigol-mcp --transport http` and allow the configured
+Start the server with `--transport http` as shown above and allow the configured
 port through the server's firewall for the intended clients. Clients connect
 using the server computer's reachable hostname or IP, not `0.0.0.0`.
 `RIGOL_IP` still refers to the scope, which may be a different device.
@@ -85,7 +91,7 @@ list the actual hostname/IP clients will use in `--allowed-hosts`.
 
 ### Native HTTPS
 
-Select HTTPS and add both TLS files to the server's `.env`:
+Select HTTPS and add both TLS files to the server's settings file.
 
 ```dotenv
 RIGOL_MCP_TRANSPORT=https
@@ -93,7 +99,7 @@ RIGOL_MCP_SSL_CERTFILE=certs/server.pem
 RIGOL_MCP_SSL_KEYFILE=certs/server-key.pem
 ```
 
-Restart with `uv run rigol-mcp --transport https`, or omit the flag to use the
+Restart with `--transport https`, or omit the flag to use the
 environment setting. The endpoint is `https://<server-host>:8000/mcp` on the same
 configured port. Bearer authentication still applies.
 
