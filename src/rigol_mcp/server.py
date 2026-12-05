@@ -451,8 +451,8 @@ async def list_tools() -> list[types.Tool]:
                 "Set return_points=true for JSON arrays of the displayed waveform's time and voltage points. "
                 "Use export_acquisition for the complete record in stopped acquisition memory. "
                 "If the channel's display is OFF it is auto-enabled first (flagged in the warnings). "
-                "After reading, act on any warnings — if FREQUENCY would be 9.9E37 widen the timebase; "
-                "if edges are not near the DC mean, adjust offset so right edge = N×(period/2) − 6×scale. "
+                "Widen the timebase for a too-few-cycles warning. For a mid-cycle edge warning, "
+                "use the suggested trigger or timebase adjustment. "
                 "Do not call concurrently with any other rigol tool."
             ),
             inputSchema={

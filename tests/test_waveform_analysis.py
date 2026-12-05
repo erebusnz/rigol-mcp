@@ -68,12 +68,35 @@ def test_describe_dc_flat():
     assert "DC / flat" in text
 
 
-def test_describe_square_wave_detected():
-    n = 1000
-    volts = [1.0 if (i // 100) % 2 == 0 else -1.0 for i in range(n)]
-    text = describe_waveform(_make_capture(volts))
+@pytest.mark.parametrize("duty_percent, start_us, duration_us", [
+    (50, -1200, 2400), (25, -1200, 2400),
+    (50, 100, 2400), (25, 100, 2400),
+    (5, 48, 1050),  # One falling-to-falling period, with its first edge at sample 1.
+])
+def test_describe_square_wave_with_partial_cycles(duty_percent, start_us, duration_us):
+    times_us = range(start_us, start_us + duration_us, 2)
+    volts = [3.02 if t % 1000 < duty_percent * 10 else -0.02 for t in times_us]
+    data = _make_capture(volts, x_inc=2e-6, x_origin=start_us * 1e-6)
+    data["warnings"] = ["Capture reader warning"]
+    text = describe_waveform(data)
+
     assert "pulse / square wave" in text
-    assert "duty cycle" in text
+    assert _freq_hz(text) == pytest.approx(1000, rel=0.002)
+    assert f"~{duty_percent}% duty cycle" in text
+    assert "Left edge" not in text
+    assert "Right edge" not in text
+    assert "Capture reader warning" in text
+
+
+def test_describe_lone_pulse():
+    volts = [3.02 if 0 <= t < 500 else -0.02 for t in range(-1200, 1200, 2)]
+    text = describe_waveform(_make_capture(volts, x_inc=2e-6, x_origin=-1.2e-3))
+    assert "pulse / square wave" in text
+    assert _freq_hz(text) is None
+    assert "duty cycle" not in text
+    assert "Left edge" not in text
+    assert "Right edge" not in text
+    assert "Fewer than 2 complete cycles" in text
 
 
 def test_describe_rising_ramp():

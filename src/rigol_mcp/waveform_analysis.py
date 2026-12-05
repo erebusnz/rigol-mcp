@@ -10,7 +10,7 @@ NOISE_FILL_FRACTION = 0.10
 # Between NOISE_FILL_FRACTION and this, the signal is real but small relative to full
 # scale (so noisy and imprecise): still analysed, but flagged with a low-amplitude warning.
 LOW_FILL_FRACTION = 0.20
-# Fraction of the half-amplitude the signal must travel past the mean before a mean-crossing
+# Fraction of the half-amplitude the signal must travel past the threshold before a crossing
 # is committed (a Schmitt-trigger band, the analogue of the scope's own trigger hysteresis).
 # Without it, a noisy trace wobbles across the mean several times at each true crossing and
 # the crossing count — and therefore the frequency — is inflated by an integer-ish factor.
@@ -28,31 +28,43 @@ def _fmt_si(value: float, unit: str) -> str:
     return f"{value:.4g} {unit}"
 
 
-def _hysteretic_crossings(v_c: list, times: list, n: int, hyst: float) -> list:
-    """Mean-crossing instants detected with Schmitt-trigger hysteresis.
-
-    A bare sign-change test (``v_c[i-1] * v_c[i] <= 0``) counts every wobble of a noisy
-    signal across the mean, inflating the crossing count and hence the frequency. Here a
-    crossing is only committed once the signal has travelled beyond ``±hyst`` of the mean,
-    so noise wobble within the band is ignored. Returns interpolated true zero-crossing
-    times, suitable for period estimation."""
+def _hysteretic_crossings(v_c: list, times: list, hyst: float) -> tuple[list[float], bool]:
+    """Return interpolated crossing times and whether the first confirmed edge rises."""
     crossings = []
-    state = 0        # +1 once above +hyst, -1 once below -hyst, 0 until the first commit
-    pending = None   # latest raw mean-crossing time, awaiting confirmation by an extreme
-    for i in range(1, n):
-        if v_c[i - 1] * v_c[i] <= 0 and v_c[i] != v_c[i - 1]:
-            pending = times[i - 1] + (times[i] - times[i - 1]) * (-v_c[i - 1]) / (v_c[i] - v_c[i - 1])
-        if v_c[i] > hyst:
-            if state == -1 and pending is not None:
-                crossings.append(pending)
-                pending = None
-            state = 1
-        elif v_c[i] < -hyst:
-            if state == 1 and pending is not None:
-                crossings.append(pending)
-                pending = None
-            state = -1
-    return crossings
+    state = 0
+    first_rising = False
+    pending = None   # latest zero crossing, awaiting confirmation outside the hysteresis band
+    for i, value in enumerate(v_c):
+        if i and v_c[i - 1] * value <= 0 and value != v_c[i - 1]:
+            pending = times[i - 1] + (times[i] - times[i - 1]) * (-v_c[i - 1]) / (value - v_c[i - 1])
+        if value > hyst:
+            new_state = 1
+        elif value < -hyst:
+            new_state = -1
+        else:
+            continue
+        if state == 0:
+            first_rising = new_state == -1
+        elif new_state != state and pending is not None:
+            crossings.append(pending)
+            pending = None
+        state = new_state
+    return crossings, first_rising
+
+
+def _pulse_timing(crossings: list[float], first_rising: bool) -> tuple[float, float] | None:
+    """Return mean period and percent high over complete cycles between like edges."""
+    cycles = (len(crossings) - 1) // 2
+    if cycles < 1:
+        return None
+    last = 2 * cycles
+    span = crossings[last] - crossings[0]
+    if span <= 0:
+        return None
+    # Edges alternate. Only rising-to-falling intervals inside these cycles count as high.
+    first_rise = 0 if first_rising else 1
+    high_time = sum(crossings[i + 1] - crossings[i] for i in range(first_rise, last, 2))
+    return span / cycles, 100 * high_time / span
 
 
 def describe_waveform(data: dict) -> str:
@@ -119,12 +131,6 @@ def describe_waveform(data: dict) -> str:
         )
         return "\n".join(lines)
 
-    # --- Zero crossings relative to mean (handles DC offset), with hysteresis so noise
-    # wobble near the mean does not spawn spurious crossings and inflate the frequency. ---
-    v_c = [v - vmean for v in voltages]
-    hyst = (vpp / 2) * CROSSING_HYSTERESIS
-    crossings = _hysteretic_crossings(v_c, times, n, hyst)
-
     # --- Pulse / square wave detection (bimodal: most points near rails) ---
     rail_thr = vpp * 0.15
     near_rail = sum(
@@ -133,8 +139,13 @@ def describe_waveform(data: dict) -> str:
     )
     is_pulse = (near_rail / n) > 0.70 and vpp > 1e-3
 
+    # Pulse edges cross halfway between the rails, even when a short duty cycle skews the mean.
+    threshold = (vmin + vmax) / 2 if is_pulse else vmean
+    v_c = [v - threshold for v in voltages]
+    hyst = (vpp / 2) * CROSSING_HYSTERESIS
+    crossings, first_rising = _hysteretic_crossings(v_c, times, hyst)
+
     # --- Signal classification ---
-    freq_est = None
     period_est = None
     half_periods = []
 
@@ -142,8 +153,12 @@ def describe_waveform(data: dict) -> str:
         lines.append("Shape  : DC / flat (Vpp < 1 mV)")
 
     elif is_pulse:
-        duty = sum(1 for v in voltages if v > vmean) / n * 100
-        lines.append(f"Shape  : pulse / square wave (~{duty:.0f}% duty cycle)")
+        shape = "pulse / square wave"
+        timing = _pulse_timing(crossings, first_rising)
+        if timing is not None:
+            period_est, duty = timing
+            shape += f" (~{duty:.0f}% duty cycle)"
+        lines.append(f"Shape  : {shape}")
 
     elif len(crossings) < 2:
         # No crossings → ramp or very slow signal
@@ -162,8 +177,6 @@ def describe_waveform(data: dict) -> str:
         half_periods = [crossings[i + 1] - crossings[i] for i in range(len(crossings) - 1)]
         avg_hp     = sum(half_periods) / len(half_periods)
         period_est = avg_hp * 2
-        freq_est   = 1.0 / period_est if period_est > 0 else None
-        num_cycles = window_s / period_est if period_est > 0 else 0
 
         # Detect envelope trend via RMS of first vs last third
         third = n // 3
@@ -185,11 +198,13 @@ def describe_waveform(data: dict) -> str:
             shape = "sustained oscillation"
 
         lines.append(f"Shape  : {shape}")
-        if freq_est:
-            lines.append(
-                f"Freq   : ~{_fmt_si(freq_est,'Hz')}  (period ~{_fmt_si(period_est,'s')},  "
-                f"{num_cycles:.1f} cycles visible,  {len(crossings)} zero crossings)"
-            )
+
+    if period_est and period_est > 0:
+        crossing_label = "pulse edges" if is_pulse else "zero crossings"
+        lines.append(
+            f"Freq   : ~{_fmt_si(1 / period_est,'Hz')}  (period ~{_fmt_si(period_est,'s')},  "
+            f"{window_s / period_est:.1f} cycles visible,  {len(crossings)} {crossing_label})"
+        )
 
     # --- Data quality warnings ---
     warnings = list(upstream_warnings)
@@ -295,13 +310,13 @@ def describe_waveform(data: dict) -> str:
             "9.9E37 (scope's invalid sentinel). Widen timebase scale."
         )
 
-    if abs(voltages[0] - vmean) > edge_thr:
+    if not is_pulse and abs(voltages[0] - vmean) > edge_thr:
         warnings.append(
             f"Left edge = {_fmt_si(voltages[0],'V')} (not at mean) — waveform starts mid-cycle. "
             "Trigger offset or timebase may need adjustment."
         )
 
-    if abs(voltages[-1] - vmean) > edge_thr:
+    if not is_pulse and abs(voltages[-1] - vmean) > edge_thr:
         if period_est:
             suggested = f"  To fix: set offset = N×{_fmt_si(period_est/2,'s')} − 6×scale for integer N."
         else:
