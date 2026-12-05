@@ -1,6 +1,8 @@
 # rigol-mcp
 
-Control a Rigol oscilloscope from Claude, Codex, Cursor, or another Model Context Protocol (MCP) client. You can configure the scope, take measurements, inspect the displayed waveform, and save a triggered acquisition for offline analysis.
+`rigol-mcp` is an unofficial, community-maintained Model Context Protocol (MCP) server for RIGOL oscilloscopes. The server is open source under the [MIT License](https://github.com/erebusnz/rigol-mcp/blob/main/LICENSE).
+
+Use Claude, Codex, Cursor, or another MCP client to configure the scope, take measurements, inspect the displayed waveform, and save a triggered acquisition for offline analysis.
 
 ## Choose how to connect
 
@@ -120,14 +122,14 @@ From your client, ask **“Use `idn` to identify the scope, then show me which c
 
 ## Supported hardware
 
-Support is selected by exact model name and covers analog channels.
+Support depends on the exact oscilloscope model and covers analog channels. For the operations tested on individual instruments, see the [hardware test results by model](https://github.com/erebusnz/rigol-mcp/blob/main/docs/hardware-testing.md#test-status-by-model).
 
-| Rigol series | Analog channels | Supported operations |
+| Rigol series | Analog channels | Implemented operations |
 |---|---|---|
 | DS1000Z / MSO1000Z | 4 | Control, measurements, screenshots, displayed waveforms, acquisition information, and full memory export |
 | DHO800 / DHO900 / DHO1000 / DHO1000U / DHO4000 | 2 or 4 | Control, measurements, screenshots, displayed waveforms, acquisition information, and full memory export |
 | MHO900 / MHO98 | 4 | Control, measurements, screenshots, displayed waveforms, and acquisition information |
-| DS2000A / MSO2000A, MHO2000, DHO5000 / MHO5000, MSO/DS9000 | 2, 4, 6, or 8 | Model and channel information only ([pending hardware testing](https://github.com/erebusnz/rigol-mcp/blob/main/docs/hardware-testing.md)) |
+| DS2000A / MSO2000A, MHO2000, DHO5000 / MHO5000, MSO/DS9000 | 2, 4, 6, or 8 | Model and channel information only |
 
 Find your exact model in the [hardware catalog](https://github.com/erebusnz/rigol-mcp/blob/main/docs/hardware-support.md#model-catalog). If you have access to a Rigol scope, we welcome [pull requests with hardware test results](https://github.com/erebusnz/rigol-mcp/blob/main/docs/hardware-testing.md#contribute-a-test).
 
@@ -140,6 +142,8 @@ Find your exact model in the [hardware catalog](https://github.com/erebusnz/rigo
 > The rising edge on channel 1 rings. Place the cursors on two adjacent peaks and measure the ringing period.
 
 ![Oscilloscope trace with cursors on adjacent peaks of a damped oscillation](https://raw.githubusercontent.com/erebusnz/rigol-mcp/main/media/example.png)
+
+*Screenshot from a RIGOL oscilloscope. Cursors A and B mark adjacent peaks to measure the ringing period.*
 
 ## Testing
 
