@@ -248,9 +248,7 @@ def _open_usb_scope() -> tuple[pyvisa.ResourceManager, pyvisa.resources.Resource
         + "\n\nThe scope's USB interface must be bound to a supported driver:\n"
         "  - WinUSB (install via Zadig) -> handled by the built-in pyvisa-py backend\n"
         "  - USBTMC (native driver)     -> requires NI-VISA / IVI VISA (visa32.dll) installed\n"
-        "\nIf the @py backend reports the USB backend is unavailable, libusb may be missing\n"
-        "for this interpreter: libusb-package has no wheel for every Python (e.g. 3.14), so\n"
-        "run on a Python it ships wheels for, or use the native USBTMC driver via NI-VISA."
+        "\nIf the @py USB backend is unavailable, install libusb 1.0 for your platform."
     )
     if retryable_open_error is not None:
         retryable_open_error.add_note(message)

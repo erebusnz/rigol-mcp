@@ -21,9 +21,13 @@ The server selects the VISA backend that matches the driver bound to the scope's
 | Native USB Test and Measurement Device driver | NI-VISA or another IVI VISA runtime (`@ivi`) | Use the driver and VISA runtime supplied with your instrument software, such as Rigol UltraSigma with NI-VISA. |
 | WinUSB | PyVISA-py (`@py`) | Bind the scope's USB interface to WinUSB using Zadig. |
 
+On Python 3.14 and later, x86 and x64 Windows installations include libusb for the PyVISA-py backend. On native Windows ARM64, install a compatible libusb for WinUSB or use a VISA runtime with its matching driver.
+
 To install WinUSB, power on the connected scope, open Zadig, and choose **Options → List All Devices**. Select the Rigol scope by its model and verify the Rigol USB vendor ID `1AB1`. Choose **WinUSB** and then **Install Driver** or **Replace Driver**. Changing the driver binding affects which other USB software can use that interface. For UltraSigma access, restore the native USBTMC driver in Device Manager. [Zadig](https://zadig.akeo.ie/)
 
 ## Linux
+
+On Python 3.14 and later, PyVISA-py uses the system libusb 1.0 runtime by default. The package is `libusb-1.0-0` on Debian and Raspberry Pi OS, and `libusb` on Alpine. To install a bundled wheel where available, add `--with "libusb-package>=1.0.26.4" --no-build-package libusb-package` before the package name in your `uvx` command.
 
 The PyVISA-py backend needs access to the USB device. On a system using the `plugdev` group, put the following rule in `/etc/udev/rules.d/60-rigol.rules` and make sure your user belongs to that group. On other distributions, use the local group for instrument access.
 
@@ -41,7 +45,7 @@ If the interface is busy, close other instrument applications and check whether 
 
 ## macOS
 
-The project installs PyUSB and, on supported Python versions, a bundled libusb backend. If PyVISA reports that the USB backend is unavailable, install libusb for your system or use the project's default Python 3.13 environment. [PyVISA-py USB requirements](https://pyvisa.readthedocs.io/projects/pyvisa-py/en/latest/installation.html)
+Intel and Apple silicon Macs use the bundled libusb backend. If PyVISA reports that the USB backend is unavailable, install the system libusb 1.0 runtime. [PyVISA-py USB requirements](https://pyvisa.readthedocs.io/projects/pyvisa-py/en/latest/installation.html)
 
 ## Verify the connection
 
