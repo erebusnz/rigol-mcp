@@ -7,10 +7,13 @@ import time
 from rigol_mcp.lan import TRIGGER_STATUSES
 from rigol_mcp.models import ANALOG_CHANNELS
 from rigol_mcp.scope import (
-    check_scpi_error, checked_lan_operation, get_driver, get_trigger_settings, get_waveform, require_channel_enabled,
+    check_scpi_error, checked_lan_operation, get_driver, get_scope_state, get_trigger_settings, get_waveform,
+    require_channel_enabled, run,
     set_trigger, validate_analog_channel, write_acquisition_command,
 )
+from rigol_mcp.scpi import INVALID_SENTINEL
 from rigol_mcp.waveform_analysis import describe_waveform
+from rigol_mcp.waveform_timing import crossing_offset
 
 _SWEEP = {"AUTO": "AUTO", "NORM": "NORM", "NORMAL": "NORM"}
 _COUPLING = {"AC": "AC", "DC": "DC", "LFR": "LFR", "LFREJECT": "LFR", "HFR": "HFR", "HFREJECT": "HFR"}
@@ -397,3 +400,55 @@ def arm_and_get_waveforms(scope, channels: list[str], trigger: dict | None = Non
             raise RuntimeError("The scope resumed during waveform readout. The captured record may have changed.")
         sections.append(describe_waveform(data))
     return "\n\n".join(sections)
+
+
+def _alignment_setup(scope, channel):
+    state = get_scope_state(scope)
+    trigger = {key: value for key, value in state["trigger"].items() if key != "status"}
+    source = trigger.get("source", "").upper().replace("CHANNEL", "CHAN")
+    level = _as_float(trigger.get("level_v", ""))
+    if (source != channel or trigger.get("slope", "").upper() not in ("POS", "NEG", "POSITIVE", "NEGATIVE")
+            or not math.isfinite(level) or abs(level) >= INVALID_SENTINEL
+            or state["timebase"]["mode"].upper() != "MAIN"):
+        return None
+    return {
+        "trigger": trigger, "channel": state["channels"][channel], "timebase": state["timebase"],
+        "trigger_coupling": scope.query(":TRIGger:COUPling?").strip(),
+        "holdoff_s": _read_number(scope, ":TRIGger:HOLDoff?", "trigger holdoff"),
+    }
+
+
+@checked_lan_operation
+def suggest_timebase_offset(scope, channel: str, crossing_v: float, slope: str, timeout_s: float = 5.0,
+                            *, cancel_event=None) -> dict:
+    """Acquire two fresh shots and locate the requested crossing relative to their common trigger."""
+    _validate_timeout(timeout_s)
+    if isinstance(crossing_v, bool) or not isinstance(crossing_v, (int, float)) or not math.isfinite(crossing_v):
+        raise ValueError("crossing_v must be a finite voltage")
+    if slope not in ("POS", "NEG"):
+        raise ValueError("slope must be POS or NEG")
+    _driver(scope, "supports_trigger_wait", "Waveform alignment")
+    channel = validate_analog_channel(scope, channel)
+    require_channel_enabled(scope, channel)
+    setup = _alignment_setup(scope, channel)
+    if setup is None:
+        return {"reason": "Alignment needs the main timebase and a single-slope edge trigger on the selected channel."}
+    current_offset = _as_float(setup["timebase"]["offset_s"])
+    if not math.isfinite(current_offset) or abs(current_offset) >= INVALID_SENTINEL:
+        return {"reason": "The current timebase offset is unavailable."}
+
+    shots = []
+    for _ in range(2):
+        if cancel_event is not None and cancel_event.is_set():
+            return {"reason": "Alignment capture cancelled."}
+        # Witness an active acquisition before each single. Two reads of an already stopped trace
+        # cannot establish repeatable phase, even when their samples agree exactly.
+        active = run(scope)
+        status, _, outcome, _ = _wait_for_status(scope, timeout_s, cancel_event, status_before_arm=active)
+        if outcome != "observed" or status != "STOP":
+            return {"reason": f"Alignment capture {outcome} before a fresh stopped trace was confirmed."}
+        shot = get_waveform(scope, channel, require_enabled=True)
+        if scope.query(":TRIGger:STATus?").strip().upper() != "STOP" or _alignment_setup(scope, channel) != setup:
+            return {"reason": "The acquisition resumed or the scope settings changed during the alignment check."}
+        shots.append(shot)
+    return crossing_offset(shots[1], shots[0], crossing_v, slope, current_offset)

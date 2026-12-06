@@ -1,6 +1,9 @@
-"""SCPI program message headers, excluding argument data."""
+"""SCPI program message headers and numeric conventions."""
 
 import re
+
+# Rigol returns values around ±9.9E37 for unavailable measurements or samples.
+INVALID_SENTINEL = 9.0e37
 
 _SEPARATOR = re.compile(r"""[;'"]|#[0-9]""")
 

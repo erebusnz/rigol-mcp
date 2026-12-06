@@ -1,6 +1,7 @@
 """Trigger and acquisition settings for supported scope families."""
 
 import json
+import math
 from types import SimpleNamespace
 
 import pytest
@@ -566,3 +567,55 @@ def test_capture_rejects_readout_if_acquisition_resumed():
         acq.arm_and_get_waveforms(scope, ["CHAN1", "CHAN2"])
     assert ":WAV:SOUR CHAN2" not in scope.written
     assert scope.written.count(":SINGle") == 1
+
+
+@pytest.mark.parametrize("slope,shift,change_trigger", [
+    ("POS", 0, False), ("NEG", 0, False), ("POS", 0.23, False), ("POS", 0, True),
+])
+async def test_requested_alignment_uses_crossing_phase_with_065_v_trigger(monkeypatch, slope, shift, change_trigger):
+    scope = capture_scope("STOP")
+    monkeypatch.setattr(srv, "get_scope", lambda: scope)
+    scope.state[":TRIGger:EDGE:LEVel"] = "0.65"
+    offset, dt = 80e-6, 2e-6
+    start = offset - 1.2e-3
+    phase = math.asin(0.65 / 1.2)
+    scope.responses.update({":TIM:SCAL?": "0.0002", ":TIM:OFFS?": str(offset), ":TIM:MODE?": "MAIN",
+                            ":WAV:PRE?": f"2,0,1200,1,{dt},{start},0,1,0,0"})
+    for channel in range(1, 5):
+        for field, value in (("DISP", "1"), ("SCAL", "0.5"), ("OFFS", "0"), ("COUP", "DC"), ("PROB", "10")):
+            scope.responses[f":CHAN{channel}:{field}?"] = value
+
+    read = scope.query
+    def query(command):
+        armed = scope.written.count(":SINGle")
+        if command == ":TRIGger:STATus?":
+            return "RUN" if scope.written.count(":RUN") > armed else "STOP"
+        if command == ":WAV:DATA?":
+            extra_phase = 2 * math.pi * shift if armed == 2 else 0
+            return ",".join(str(1.2 * math.sin(2 * math.pi * 1000 * (start + i * dt) + phase + extra_phase))
+                            for i in range(1200))
+        if change_trigger and armed == 2 and command == ":TRIGger:EDGE:LEVel?":
+            return "0.5"
+        return read(command)
+    scope.query = query
+
+    reply = await srv._dispatch_tool("suggest_timebase_offset", {"channel": "CHAN1", "crossing_v": 0, "slope": slope})
+    result = json.loads(reply[0].text)
+    assert scope.written.count(":RUN") == scope.written.count(":SINGle") == 2
+    assert not any(cmd.startswith((":TIM", ":TRIG")) for cmd in scope.written)
+    if shift or change_trigger:
+        assert "reason" in result and "offset_s" not in result
+    else:
+        end = start + 1199 * dt
+        first = ((0 if slope == "POS" else math.pi) - phase) / (2 * math.pi * 1000)
+        cross = first + math.floor((end - first) * 1000) / 1000
+        assert result["crossing_time_s"] == pytest.approx(cross, abs=dt)
+        assert result["offset_s"] == pytest.approx(offset + cross - end, abs=dt)
+
+
+def test_alignment_timeout_withholds_offset_and_does_not_arm_again(monkeypatch):
+    scope = capture_scope("WAIT")
+    monkeypatch.setattr(acq, "_alignment_setup", lambda *_: {"timebase": {"offset_s": "0"}})
+    result = acq.suggest_timebase_offset(scope, "CHAN1", 0, "POS", timeout_s=0.1)
+    assert "timeout" in result["reason"] and "offset_s" not in result
+    assert scope.written == [":RUN", ":SINGle"]

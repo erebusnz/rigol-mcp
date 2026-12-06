@@ -71,7 +71,6 @@ def test_describe_dc_flat():
 @pytest.mark.parametrize("duty_percent, start_us, duration_us", [
     (50, -1200, 2400), (25, -1200, 2400),
     (50, 100, 2400), (25, 100, 2400),
-    (5, 48, 1050),  # One falling-to-falling period, with its first edge at sample 1.
 ])
 def test_describe_square_wave_with_partial_cycles(duty_percent, start_us, duration_us):
     times_us = range(start_us, start_us + duration_us, 2)
@@ -88,6 +87,14 @@ def test_describe_square_wave_with_partial_cycles(duty_percent, start_us, durati
     assert "Capture reader warning" in text
 
 
+def test_single_falling_to_falling_interval_only_reports_observed_high_fraction():
+    v = [3.02 if t % 1000 < 50 else -0.02 for t in range(48, 1098, 2)]
+    text = describe_waveform(_make_capture(v, x_inc=2e-6, x_origin=48e-6))
+    assert "one like-edge interval of 1 ms, 5% high" in text
+    assert _freq_hz(text) is None
+    assert "duty cycle" not in text
+
+
 def test_describe_lone_pulse():
     volts = [3.02 if 0 <= t < 500 else -0.02 for t in range(-1200, 1200, 2)]
     text = describe_waveform(_make_capture(volts, x_inc=2e-6, x_origin=-1.2e-3))
@@ -97,6 +104,51 @@ def test_describe_lone_pulse():
     assert "Left edge" not in text
     assert "Right edge" not in text
     assert "Fewer than 2 complete cycles" in text
+
+
+@pytest.mark.parametrize("display_peaks", [False, True])
+def test_noise_with_and_without_two_apparent_rails_has_no_period_or_alignment(display_peaks):
+    rng = random.Random(812)
+    if display_peaks:
+        # A coarse display of noise can alternate between envelopes near the two extrema.
+        volts = [rng.choice((-1.5, 1.5)) + rng.uniform(-0.1, 0.1) for _ in range(1200)]
+    else:
+        volts = [rng.gauss(0, 0.4) for _ in range(1200)]
+    data = _make_capture(volts, x_inc=2e-6)
+    data.update(y_scale_v_per_div=0.5, warnings=["Reader note"])
+    text = describe_waveform(data)
+    assert "Timing : unresolved" in text and "Reader note" in text
+    assert _freq_hz(text) is None
+    assert all(word not in text for word in ("duty cycle", "square wave", "mid-cycle", "set offset"))
+
+
+@pytest.mark.parametrize("end_hz", [1025, 1200, 2000, 800])
+def test_chirp_reports_observed_range_instead_of_a_fixed_frequency(end_hz):
+    times = [i * 1e-6 for i in range(6200)]
+    rate = (end_hz - 1000) / times[-1]
+    volts = [math.sin(2 * math.pi * (1000 * t + 0.5 * rate * t * t) + 0.3) for t in times]
+    text = describe_waveform(_make_capture(volts))
+    assert "varying period (observed cycle rates" in text
+    assert _freq_hz(text) is None and "set offset" not in text
+
+
+def test_resolved_rate_with_varying_or_under_sampled_pulse_widths():
+    for widths in ((120, 160), (2, 2)):
+        volts = [1 if i % 500 < widths[(i // 500) % 2] else -1 for i in range(3450)]
+        text = describe_waveform(_make_capture(volts, x_inc=2e-6))
+        assert _freq_hz(text) == pytest.approx(1000)
+        assert "Duty   : unresolved" in text and "duty cycle" not in text
+
+
+def test_edge_regularity_alone_does_not_establish_waveform_repetition():
+    # The level crossings repeat at 1 kHz, but successive positive/negative lobes swap amplitudes.
+    volts = []
+    for i in range(6000):
+        phase = i % 500
+        large_lobe = (phase < 250) == ((i // 500) % 2 == 0)
+        volts.append((1.8 if large_lobe else 0.52) * math.sin(2 * math.pi * phase / 500))
+    text = describe_waveform(_make_capture(volts, x_inc=2e-6))
+    assert _freq_hz(text) is None and "does not repeat" in text
 
 
 def test_describe_rising_ramp():

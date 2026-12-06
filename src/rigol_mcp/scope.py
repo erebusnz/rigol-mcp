@@ -16,7 +16,7 @@ import pyvisa
 
 from rigol_mcp.lan import CHECK_TIMEOUT_MS, REPLY_ERRORS, LanBatch, OutOfStepError, verify_in_step
 from rigol_mcp.models import ModelCapabilities, capabilities_for
-from rigol_mcp.scpi import program_headers
+from rigol_mcp.scpi import INVALID_SENTINEL, program_headers
 
 from rigol_mcp.drivers import (
     ScopeDriver,
@@ -576,7 +576,7 @@ def _invalid_readout(value) -> bool:
         number = float(value)
     except (TypeError, ValueError):
         return True
-    return not math.isfinite(number) or abs(number) >= _INVALID_SENTINEL
+    return not math.isfinite(number) or abs(number) >= INVALID_SENTINEL
 
 
 @checked_lan_operation
@@ -805,11 +805,6 @@ def measure_between(
 # (>~500 ms/div) may still need a manual re-capture after the first sweep completes.
 _WAVEFORM_DATA_RETRY_S = 6.0
 
-# Rigol scopes return ±9.9E37 when a measurement cannot be made (overflow, no signal,
-# or — indistinguishably — the source channel being disabled). Anything at or beyond
-# this magnitude is the sentinel, never a real reading.
-_INVALID_SENTINEL = 9.0e37
-
 
 @checked_lan_operation
 def ensure_channel_displayed(scope: pyvisa.resources.Resource, channel: str) -> str | None:
@@ -844,7 +839,7 @@ def annotate_measurement_value(value: str) -> str:
         f = float(value)
     except ValueError:
         return value
-    if abs(f) >= _INVALID_SENTINEL:
+    if abs(f) >= INVALID_SENTINEL:
         return (
             f"{value} (scope invalid/overflow sentinel — measurement could not be made; "
             "check timebase, V/div, trigger, and that the signal is on screen)"
@@ -1081,7 +1076,7 @@ def get_waveform(scope: pyvisa.resources.Resource, channel: str, *, require_enab
     except Exception:
         y_offset = None
 
-    if any(abs(v) >= _INVALID_SENTINEL for v in voltages):
+    if any(abs(v) >= INVALID_SENTINEL for v in voltages):
         warnings.append(
             "Waveform contains 9.9E37 invalid-sentinel samples — the scope had no valid "
             "data for this channel; min/max/mean statistics are unreliable. Re-capture "
