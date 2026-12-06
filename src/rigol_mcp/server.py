@@ -32,7 +32,7 @@ from mcp.server.stdio import stdio_server
 from rigol_mcp.waveform_analysis import describe_waveform as _describe_waveform
 from rigol_mcp.memory_export import get_acquisition_info, export_acquisition
 from rigol_mcp.acquisition_settings import (
-    arm_and_get_waveforms, set_acquisition, set_trigger_options, wait_for_trigger,
+    arm_and_get_waveforms, set_acquisition, set_trigger_options, suggest_timebase_offset, wait_for_trigger,
 )
 from rigol_mcp.models import ANALOG_CHANNELS
 from rigol_mcp.worker import InstrumentWorker
@@ -253,10 +253,8 @@ async def list_tools() -> list[types.Tool]:
             description=(
                 "Set the horizontal timebase. "
                 "scale_s_div: seconds per division (e.g. 0.001 for 1 ms/div). "
-                "offset_s: shifts the display window; time_start = offset_s − 6×scale_s_div, time_end = offset_s + 6×scale_s_div. "
-                "Trigger (t=0) is always a zero crossing when using edge trigger. "
-                "To align the right edge to a zero crossing at time T: set offset_s = T − 6×scale_s_div. "
-                "To put the trigger at the left edge of the screen: set offset_s = +6×scale_s_div. "
+                "offset_s shifts the displayed window relative to the trigger. "
+                "For alignment to a particular voltage crossing, use suggest_timebase_offset. "
                 "Parameter names match get_scope_state output for easy round-tripping. "
                 "Returns the resulting timebase configuration. "
                 "Do not call concurrently with any other rigol tool."
@@ -444,15 +442,14 @@ async def list_tools() -> list[types.Tool]:
                 "cheaper and easier to reason over than an image. "
                 "Stop or single-trigger the scope first for consistent data. "
                 "By default returns a plain-text analysis: signal shape, frequency/period, amplitude, "
-                "DC offset, cycle count, and data-quality warnings (e.g. mid-cycle edges, invalid frequency). "
+                "DC offset, cycle count, and data-quality warnings (e.g. low amplitude or unresolved timing). "
                 "Amplitude is judged against the channel's V/div: a trace filling under ~10% of the vertical "
                 "screen is flagged as noise floor and its shape/frequency are not reported, and one filling "
                 "under ~20% gets a low-amplitude warning (reduce V/div and re-capture for a clean signal). "
                 "Set return_points=true for JSON arrays of the displayed waveform's time and voltage points. "
                 "Use export_acquisition for the complete record in stopped acquisition memory. "
                 "If the channel's display is OFF it is auto-enabled first (flagged in the warnings). "
-                "After reading, act on any warnings — if FREQUENCY would be 9.9E37 widen the timebase; "
-                "if edges are not near the DC mean, adjust offset so right edge = N×(period/2) − 6×scale. "
+                "Frequency and duty are reported when repeat timing and pulse widths are resolved. "
                 "Do not call concurrently with any other rigol tool."
             ),
             inputSchema={
@@ -585,6 +582,25 @@ async def list_tools() -> list[types.Tool]:
             },
         ),
         types.Tool(
+            name="suggest_timebase_offset",
+            description=(
+                "For an explicit right-edge alignment target, start and single-trigger two fresh acquisitions "
+                "on the enabled channel using its current edge trigger. Return a suggested horizontal offset "
+                "in seconds when the requested voltage crossing repeats at the same phase, or a reason timing "
+                "is unresolved. The result is advisory. Successful capture leaves the scope stopped."
+            ),
+            inputSchema={
+                "type": "object", "additionalProperties": False, "required": ["channel", "crossing_v", "slope"],
+                "properties": {
+                    "channel": {"type": "string", "enum": list(ANALOG_CHANNELS)},
+                    "crossing_v": {"type": "number", "description": "Voltage to align at the last displayed sample"},
+                    "slope": {"type": "string", "enum": ["POS", "NEG"], "description": "Target crossing direction"},
+                    "timeout_s": {"type": "number", "exclusiveMinimum": 0, "maximum": 120, "default": 5,
+                                  "description": "Trigger wait per acquisition in seconds"},
+                },
+            },
+        ),
+        types.Tool(
             name="autoscale",
             description=(
                 "Run the scope's auto-setup (timebase, vertical scale, trigger). "
@@ -607,7 +623,7 @@ async def call_tool(name: str, arguments: dict) -> list[types.ContentBlock]:
     if _worker is None or _worker_users == 0:
         raise RuntimeError("Instrument worker is not running")
     # Trigger waits can release the worker between instrument queries on cancellation.
-    cancel_event = Event() if name in ("wait_for_trigger", "arm_and_get_waveforms") else None
+    cancel_event = Event() if name in ("wait_for_trigger", "arm_and_get_waveforms", "suggest_timebase_offset") else None
     if cancel_event is None:
         future = _worker.submit(_dispatch_tool, name, arguments)
     else:
@@ -761,6 +777,11 @@ async def _dispatch_tool(name: str, arguments: dict, *, cancel_event=None) -> li
         text = await _call(arm_and_get_waveforms, arguments["channels"], trigger=arguments.get("trigger"),
                            timeout_s=arguments.get("timeout_s", 5.0), cancel_event=cancel_event, _retry=False)
         return [types.TextContent(type="text", text=text)]
+
+    if name == "suggest_timebase_offset":
+        result = await _call(suggest_timebase_offset, arguments["channel"], arguments["crossing_v"], arguments["slope"],
+                             timeout_s=arguments.get("timeout_s", 5.0), cancel_event=cancel_event, _retry=False)
+        return [types.TextContent(type="text", text=json.dumps(result, indent=2))]
 
     if name == "measure":
         value = await _call(measure, arguments["channel"], arguments["item"])
